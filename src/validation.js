@@ -2,7 +2,7 @@ import { countWords, speakingSeconds, stripMarkdown } from './format.js';
 
 const validationTests = ['Agenda relevance', 'Portfolio alignment', 'Target relevance', 'Evidence exists', 'No fabricated citation', 'Legal classification accurate', 'POI usable in MUN', 'Aggression matches slider', 'Controversy matches slider', 'Diplomacy matches slider', 'Length matches slider', 'Word count calculated', 'Speaking time calculated', 'Important phrases emphasized', 'No ceremonial opening', 'Simple English', 'Direct question', 'Strong pressure point', 'Distinct tactical purpose'];
 
-export const POI_TYPES = ['AUTO', 'POLICY CONTRADICTION', 'LEGAL ERROR', 'LEGAL TRAP', 'COMMITMENT CONTRADICTION', 'EVIDENCE TRAP', 'ACCOUNTABILITY', 'FINANCIAL PRESSURE', 'IMPLEMENTATION FAILURE', 'VOTING CONTRADICTION', 'TREATY / OBLIGATION', 'HISTORICAL CONTRADICTION', 'CONTROVERSY', 'CUSTOM'];
+export const POI_TYPES = ['AUTO', 'POLICY CONTRADICTION', 'LEGAL ERROR', 'LEGAL TRAP', 'COMMITMENT CONTRADICTION', 'EVIDENCE TRAP', 'ACCOUNTABILITY', 'FINANCIAL PRESSURE', 'IMPLEMENTATION FAILURE', 'VOTING CONTRADICTION', 'TREATY / OBLIGATION', 'HISTORICAL CONTRADICTION', 'CONTROVERSY', 'Custom'];
 const TYPE_ALIASES = new Map([['ACCOUNTABILITY QUESTION', 'ACCOUNTABILITY'], ['COMMITMENT TRAP', 'COMMITMENT CONTRADICTION'], ['IMPLEMENTATION CONTRADICTION', 'IMPLEMENTATION FAILURE'], ['LEGAL PRESSURE', 'LEGAL TRAP'], ['TACTICAL TRAP', 'EVIDENCE TRAP'], ['HIGH PRESSURE', 'ACCOUNTABILITY'], ['MODERATE PRESSURE', 'ACCOUNTABILITY'], ['LOW PRESSURE', 'ACCOUNTABILITY']]);
 export function normalizeClassification(value) {
   const raw = String(value || 'AUTO').trim().toUpperCase().replace(/[\s_-]+/g, ' ');
@@ -16,7 +16,7 @@ export function validateMissionInputs({ agenda, portfolio, apiKey, poiCount }) {
   if (!agenda.trim()) return 'Enter an agenda/topic.';
   if (!portfolio.trim()) return 'Enter your portfolio/country.';
   if (!apiKey.trim()) return 'Missing Gemini API key. Enter your key and try again.';
-  if (!Number.isInteger(poiCount) || poiCount < 1 || poiCount > 20) return 'Choose a POI count from 1 to 20.';
+  if (!Number.isInteger(poiCount) || poiCount < 1 || poiCount > 250) return 'Choose a POI count from 1 to 250.';
   return '';
 }
 

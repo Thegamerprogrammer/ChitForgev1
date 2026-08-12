@@ -6,6 +6,8 @@ import { WorldMap } from './map.jsx';
 import { loadStoredKey, saveApiKey, clearStoredKey } from './state.js';
 import { generateFollowUp, generateMission, regenerateChit, lengthInfo } from './generation.js';
 import { discoverGeminiModels, refreshModelCapabilities, MODEL_SELECTION_MODES } from './gemini.js';
+import { runResearch, runReview, THINKING_MODES } from './researchPipeline.js';
+import { parseCountryList } from './countries.js';
 import { validateMissionInputs } from './validation.js';
 import { downloadBrief } from './export.js';
 import { renderMarkdownBold } from './format.js';
@@ -26,10 +28,17 @@ function App() {
   const [showKey, setShowKey] = useState(false);
   const [sliders, setSliders] = useState(defaultSliders);
   const [poiCount, setPoiCount] = useState(5);
-  const [selected, setSelected] = useState([]);
+  const [targetCountries, setTargetCountries] = useState([]);
+  const [opposition, setOpposition] = useState([]);
+  const [selectionHistory, setSelectionHistory] = useState([]);
+  const [countryInput, setCountryInput] = useState('');
+  const [countryError, setCountryError] = useState('');
   const [mode, setMode] = useState('selected_global');
   const [includeFollowUp, setIncludeFollowUp] = useState(false);
   const [poiTypes, setPoiTypes] = useState(['AUTO']);
+  const [customPoiType, setCustomPoiType] = useState('');
+  const [usePerCountryPoiCount, setUsePerCountryPoiCount] = useState(false);
+  const [poiCounts, setPoiCounts] = useState({});
   const [activity, setActivity] = useState([]);
   const [portfolioProfile, setPortfolioProfile] = useState(null);
   const [recommendations, setRecommendations] = useState([]);
@@ -42,6 +51,15 @@ function App() {
   const [modelCatalog, setModelCatalog] = useState(null);
   const [modelInfo, setModelInfo] = useState(null);
   const [modelLoading, setModelLoading] = useState(false);
+  const [reviewModelId, setReviewModelId] = useState('');
+  const [researchThinking, setResearchThinking] = useState('AUTO');
+  const [reviewThinking, setReviewThinking] = useState('AUTO');
+  const [researchMode, setResearchMode] = useState('STANDARD');
+  const [extensiveLegalities, setExtensiveLegalities] = useState(false);
+  const [researchNotes, setResearchNotes] = useState({ extraNotes: '', links: '', freezeDate: '', guideName: '', guideText: '' });
+  const [researchStatus, setResearchStatus] = useState({ label: 'Waiting', counts: {} });
+  const [reviewStatus, setReviewStatus] = useState({ label: 'Waiting', counts: {} });
+  const [verifiedSources, setVerifiedSources] = useState([]);
   const [customBackground, setCustomBackground] = useState('');
   const [uiOpacity, setUiOpacity] = useState(100);
   const customBackgroundRef = useRef('');
@@ -68,6 +86,15 @@ function App() {
   const pushProgress = (next) => { setStatus(next); setActivity((items) => [{ time: new Date().toLocaleTimeString(), stage: next.stage, detail: next.detail, done: next.done, total: next.total }, ...items].slice(0, 14)); };
 
   const modelSelection = { modelMode, manualModelId };
+  const selectedPoiTypes = poiTypes.includes('Custom') && customPoiType.trim() ? [...poiTypes.filter((t) => t !== 'Custom'), `CUSTOM: ${customPoiType.trim()}`] : poiTypes;
+  const perCountryTotal = usePerCountryPoiCount ? targetCountries.reduce((sum, c) => sum + Number(poiCounts[c.iso] || 0), 0) : 0;
+  const totalPoiCount = poiCount;
+  const setTargetsFromText = (value) => { setCountryInput(value); const parsed = parseCountryList(value); setCountryError(parsed.errors.length ? `Country not recognized: ${parsed.errors.join(', ')}` : ''); if (!parsed.errors.length) setTargetCountries(parsed.countries.map((c) => ({ name: c.name, iso: c.iso3, iso2: c.iso2, iso3: c.iso3 }))); };
+  const recordSelectionAction = (action) => setSelectionHistory((items) => [...items, action].slice(-50));
+  const undoSelection = () => setSelectionHistory((items) => { const last = items.at(-1); if (!last) return items; if (last.role === 'portfolio') updateForm('portfolio', last.previous || ''); if (last.role === 'opposition') setOpposition((current) => last.action === 'add' ? current.filter((c) => c.iso !== last.country.iso) : [...current, last.country]); return items.slice(0, -1); });
+  const applySamePoiCount = () => setPoiCounts(Object.fromEntries(targetCountries.map((c) => [c.iso, Math.min(poiCount, 20)])));
+  const handleGuideFile = async (file) => { if (!file) return; const text = await file.text().catch(() => ''); setResearchNotes((n) => ({ ...n, guideName: file.name, guideText: text.slice(0, 20000) })); };
+  const runResearchWorkflow = async () => { setBusy(true); setError(null); setVerifiedSources([]); try { const researchModel = manualModelId || modelCatalog?.compatible?.[0]?.id; const reviewModel = reviewModelId || modelCatalog?.compatible?.[1]?.id || researchModel; const research = await runResearch({ apiKey: form.apiKey, modelId: researchModel, agenda: form.agenda, countries: targetCountries, notes: researchNotes, researchMode, thinking: researchThinking, extensiveLegalities, onProgress: (s) => setResearchStatus({ label: s.stage, counts: s.counts || {} }) }); const review = await runReview({ apiKey: form.apiKey, modelId: reviewModel, sources: research.sources, agenda: form.agenda, notes: researchNotes, thinking: reviewThinking, onProgress: (s) => setReviewStatus({ label: s.stage, counts: s.counts || {} }) }); setVerifiedSources(review.sources); setReviewStatus({ label: 'Complete', counts: review.counts }); } catch (err) { showError(err); } finally { setBusy(false); } };
   const refreshModels = async (verify = false) => {
     if (!form.apiKey.trim()) { setError({ message: 'Missing Gemini API key. Enter your key and try again.' }); return; }
     setModelLoading(true); setError(null);
@@ -75,6 +102,9 @@ function App() {
       const catalog = verify ? await refreshModelCapabilities(form.apiKey, { force: true }) : await discoverGeminiModels(form.apiKey, { force: true });
       setModelCatalog(catalog);
       if (!manualModelId && catalog.compatible[0]) setManualModelId(catalog.compatible[0].id);
+      if (!reviewModelId && catalog.compatible[1]) setReviewModelId(catalog.compatible[1].id);
+      if (manualModelId && !catalog.compatible.some((m) => m.id === manualModelId)) setError({ message: 'Selected research model is unavailable. Choose another model.' });
+      if (reviewModelId && !catalog.compatible.some((m) => m.id === reviewModelId)) setError({ message: 'Selected review model is unavailable. Choose another model.' });
     } catch (err) { showError(err); }
     finally { setModelLoading(false); }
   };
@@ -88,13 +118,13 @@ function App() {
     setRecommendations([]);
     try {
       setActivity([]);
-      const result = await generateMission({ form, sliders, selectedTargets: selected, targetingMode: mode, includeFollowUp, poiCount, poiTypes, onProgress: pushProgress, modelSelection });
+      const result = await generateMission({ form, sliders, selectedTargets: targetCountries, targetingMode: mode, includeFollowUp, poiCount: totalPoiCount, poiTypes: selectedPoiTypes, researchNotes, perCountryPoiCounts: usePerCountryPoiCount ? poiCounts : null, onProgress: pushProgress, modelSelection });
       setPortfolioProfile(result.portfolioProfile);
       setRecommendations(result.recommendedTargets || []);
       setChits(result.chits);
       setModelInfo(result.modelInfo || null);
       if (result.chits.length < poiCount && mode !== 'selected_only') setError({ message: `${result.chits.length} / ${poiCount} POIs generated. Gemini did not return enough distinct, defensible POIs after retry attempts. No duplicates were inserted.` });
-      if (!result.chits.length) setError({ message: mode === 'selected_only' && !selected.length ? 'Selected Targets Only needs at least one selected target. Zero selected targets is valid in Selected + Global Research mode.' : 'No defensible targets were discovered. Try Selected + Global Research or refine the agenda.' });
+      if (!result.chits.length) setError({ message: mode === 'selected_only' && !targetCountries.length ? 'Selected Targets Only needs at least one selected target. Zero selected targets is valid in Selected + Global Research mode.' : 'No defensible targets were discovered. Try Selected + Global Research or refine the agenda.' });
     } catch (err) {
       showError(err);
     } finally {
@@ -124,7 +154,7 @@ function App() {
   const copyText = (text) => navigator.clipboard?.writeText(text).catch(() => setError({ message: 'Clipboard access was blocked by the browser.' }));
   const copyAll = () => copyText(chits.map((chit, index) => `POI ${index + 1} — ${chit.target}\n${chit.poi}`).join('\n\n'));
   const exportBrief = (items = chits) => {
-    try { pushProgress({ stage: 'PREPARING DOCX', detail: 'Preparing professional DOCX tactical brief.', done: items.length, total: items.length || 1 }); downloadBrief({ form, sliders, portfolioProfile, chits: items, poiCount, selectedTargets: selected, modelInfo, targetMode: mode }); }
+    try { pushProgress({ stage: 'PREPARING DOCX', detail: 'Preparing professional DOCX tactical brief.', done: items.length, total: items.length || 1 }); downloadBrief({ form, sliders, portfolioProfile, chits: items, poiCount, selectedTargets: targetCountries, modelInfo, targetMode: mode }); }
     catch { setError({ message: 'DOCX export failed. Please try again in a modern browser.' }); }
   };
 
@@ -163,7 +193,7 @@ function App() {
         </div>
         <h2>Targeting Mode</h2>
         <div className="modes">{modes.map(([id, label, help]) => <label key={id} className="mode"><input type="radio" checked={mode === id} onChange={() => setMode(id)} /> <b>{label}</b><small>{help}</small></label>)}</div>
-        <label>POIs to Generate<input type="number" min="1" max="20" value={poiCount} onChange={(e) => setPoiCount(Math.max(1, Math.min(20, Number(e.target.value) || 1)))} /></label>
+        <label>Total POIs<input type="number" min="1" max="250" value={poiCount} onChange={(e) => setPoiCount(Math.max(1, Math.min(250, Number(e.target.value) || 1)))} /></label><label className="check switchField"><input type="checkbox" checked={usePerCountryPoiCount} onChange={(e) => setUsePerCountryPoiCount(e.target.checked)} /><span className="glassSwitch" aria-hidden="true"><i /></span><span>Set POI count per country</span></label>{usePerCountryPoiCount && <div className="modelBox"><button type="button" className="modelRefreshButton" onClick={applySamePoiCount}>Apply 20 to all target countries</button><p className="muted">Per-country target: {perCountryTotal || 0}, capped by Total POIs: {totalPoiCount}</p>{targetCountries.map((c) => <label key={c.iso}>{c.name} POIs<input type="number" min="1" max="250" value={poiCounts[c.iso] || ''} placeholder="Optional" onChange={(e) => setPoiCounts({ ...poiCounts, [c.iso]: Math.max(1, Math.min(250, Number(e.target.value) || 1)) })} /></label>)}</div>}
         <label className="check switchField"><input type="checkbox" checked={includeFollowUp} onChange={(e) => setIncludeFollowUp(e.target.checked)} /><span className="glassSwitch" aria-hidden="true"><i /></span><span>Generate Follow-Up</span></label>
         <h2>POI Type</h2>
         <div className="typeGrid" role="group" aria-label="POI type selection">{POI_TYPES.map((type) => <label key={type} className={`typeChip ${poiTypes.includes(type) ? 'active' : ''}`}>
@@ -173,18 +203,22 @@ function App() {
             const next = withoutAuto.includes(type) ? withoutAuto.filter((item) => item !== type) : [...withoutAuto, type];
             return next.length ? next : ['AUTO'];
           })} /> {type}
-        </label>)}</div>
+        </label>)}</div>{poiTypes.includes('Custom') && <label>Custom POI Type<input value={customPoiType} onChange={(e) => setCustomPoiType(e.target.value)} placeholder="Treaty compliance" /></label>}
 
-        <div className="notice"><b>TARGETS: OPTIONAL</b><br />{selected.length ? `${selected.length} manual target(s) selected.` : 'GLOBAL RESEARCH ENABLED unless Selected Targets Only is used.'}</div>
+        <ResearchNotesWidget notes={researchNotes} setNotes={setResearchNotes} onGuideFile={handleGuideFile} />
+        <AIWidgets modelCatalog={modelCatalog} manualModelId={manualModelId} setManualModelId={setManualModelId} reviewModelId={reviewModelId} setReviewModelId={setReviewModelId} researchThinking={researchThinking} setResearchThinking={setResearchThinking} reviewThinking={reviewThinking} setReviewThinking={setReviewThinking} researchMode={researchMode} setResearchMode={setResearchMode} extensiveLegalities={extensiveLegalities} setExtensiveLegalities={setExtensiveLegalities} onRunResearch={runResearchWorkflow} researchStatus={researchStatus} reviewStatus={reviewStatus} busy={busy} />
+
+        <div className="notice"><b>TARGETS: OPTIONAL</b><br />{targetCountries.length ? `${targetCountries.length} text target(s) selected.` : 'GLOBAL RESEARCH ENABLED unless Selected Targets Only is used.'}</div>
         {Object.keys(sliders).map((key) => <GlassRange key={key} name={key} value={sliders[key]} info={key === 'length' ? lengthInfo(sliders.length) : null} onCommit={commitSlider} />)}
         <button className="primary" onClick={runGeneration} disabled={busy}>{busy ? 'Synthesizing Tactical POIs…' : 'Generate Tactical POI Array'}</button>
         {error && <ErrorBox error={error} />}
       </section>
-      <section className="panel mapPanel"><h2>Real World Target Map</h2><MemoWorldMap selected={selected} setSelected={setSelected} portfolio={form.portfolio} /></section>
-      <aside className="panel queue glass-sidebar"><details className="settingsPanel" open><summary>Generation Settings</summary><div className="settingsGrid"><span>POI Count<b>{poiCount}</b></span><span>POI Type<b>{poiTypes.join(', ')}</b></span><span>Target Mode<b>{mode}</b></span><span>Follow-ups<b>{includeFollowUp ? 'ON' : 'OFF'}</b></span><span>Model<b>{modelInfo?.model?.displayName || modelMode}</b></span><span>Aggression<b>{sliders.aggression}</b></span><span>Controversy<b>{sliders.controversy}</b></span><span>Diplomacy<b>{sliders.diplomacy}</b></span><span>Length<b>{sliders.length}</b></span></div><GlassRange name="opacity" value={uiOpacity} onCommit={commitOpacity} /></details><h2>Selected Targets</h2>{selected.length ? selected.map((c) => <button key={c.iso} className="pill" onClick={() => setSelected(selected.filter((x) => x.iso !== c.iso))}>{c.name}<span>{c.iso}</span>×</button>) : <p className="muted">No manual targets selected. Auto-discovery can generate anyway.</p>}<button onClick={() => setSelected([])}>Clear selections</button>{recommendations.length > 0 && <><h2>AI Recommended Targets</h2>{recommendations.map((target) => <div className="recommendation" key={`${target.name}-${target.reason}`}><b>{target.name}</b><small>{target.reason}</small></div>)}</>}{(busy || status) && <ProgressPanel status={status} poiCount={poiCount} activity={activity} />}</aside>
+      <section className="panel mapPanel"><div className="modelBox"><h2>Target Countries</h2><label>Target Countries<input value={countryInput || targetCountries.map((c) => c.name).join(', ')} onChange={(e) => setTargetsFromText(e.target.value)} placeholder="IND, CHN, USA" /></label>{countryError && <p className="warn">{countryError}</p>}<p className="muted">Text-only research targets. Map left-click sets portfolio; right-click adds opposition.</p></div><h2>Real World Portfolio / Opposition Map</h2><MemoWorldMap portfolio={form.portfolio} setPortfolio={(country) => { recordSelectionAction({ role: 'portfolio', previous: form.portfolio, country }); updateForm('portfolio', country.name); }} opposition={opposition} setOpposition={setOpposition} onSelectionAction={recordSelectionAction} onUndo={undoSelection} canUndo={selectionHistory.length > 0} /></section>
+      <aside className="panel queue glass-sidebar"><details className="settingsPanel" open><summary>Generation Settings</summary><div className="settingsGrid"><span>POI Count<b>{poiCount}</b></span><span>POI Type<b>{poiTypes.join(', ')}</b></span><span>Target Mode<b>{mode}</b></span><span>Follow-ups<b>{includeFollowUp ? 'ON' : 'OFF'}</b></span><span>Model<b>{modelInfo?.model?.displayName || modelMode}</b></span><span>Aggression<b>{sliders.aggression}</b></span><span>Controversy<b>{sliders.controversy}</b></span><span>Diplomacy<b>{sliders.diplomacy}</b></span><span>Length<b>{sliders.length}</b></span></div><GlassRange name="opacity" value={uiOpacity} onCommit={commitOpacity} /></details><h2>Text Target Countries</h2>{targetCountries.length ? targetCountries.map((c) => <button key={c.iso} className="pill" onClick={() => setTargetCountries(targetCountries.filter((x) => x.iso !== c.iso))}>{c.name}<span>{c.iso}</span>×</button>) : <p className="muted">No text targets selected. Auto-discovery can generate anyway.</p>}<h2>Opposition Countries</h2>{opposition.length ? opposition.map((c) => <button key={c.iso} className="pill oppositionPill" onClick={() => setOpposition(opposition.filter((x) => x.iso !== c.iso))}>{c.name}<span>{c.iso}</span>×</button>) : <p className="muted">Right-click countries on the map to add opposition.</p>}<button onClick={() => setTargetCountries([])}>Clear text targets</button>{recommendations.length > 0 && <><h2>AI Recommended Targets</h2>{recommendations.map((target) => <div className="recommendation" key={`${target.name}-${target.reason}`}><b>{target.name}</b><small>{target.reason}</small></div>)}</>}{(busy || status) && <ProgressPanel status={status} poiCount={poiCount} activity={activity} />}</aside>
     </main>
+    {verifiedSources.length > 0 && <section className="panel intel glass-panel"><h2>Verified Evidence</h2>{verifiedSources.map((source, i) => <SourceCard key={`${source.url}-${i}`} source={{ ...source, sourceName: source.title, organization: source.domain, status: source.verificationStatus, claimSupported: source.relevantEvidence }} />)}</section>}
     {portfolioProfile && <PortfolioIntel profile={portfolioProfile} />}
-    {chits.length > 0 && <section className="poiWindow"><div className="arrayHeader"><div><span className="eyebrow">CHITFORGE</span><h2>TACTICAL POI ARRAY</h2><strong>{chits.length} / {poiCount} POIs GENERATED</strong>{modelInfo?.model && <strong>MODEL: {modelInfo.model.displayName}</strong>}<strong>FACT CHECK: 2-PASS</strong></div><div className="actions"><button onClick={copyAll}>Copy All</button><button onClick={() => exportBrief()}>Download DOCX</button><button onClick={runGeneration} disabled={busy}>Regenerate All</button></div></div><div className="chits">{chits.map((chit, i) => <ChitCard key={`${chit.target}-${i}-${chit.poi}`} chit={chit} number={i + 1} onCopy={copyText} onExport={() => exportBrief([chit])} onFollowUp={() => addFollowUp(i)} onRegenerate={() => regenerateOne(i)} />)}</div></section>}
+    {chits.length > 0 && <section className="poiWindow"><div className="arrayHeader"><div><span className="eyebrow">CHITFORGE</span><h2>TACTICAL POI ARRAY</h2><strong>{chits.length} / {totalPoiCount} POIs GENERATED</strong>{modelInfo?.model && <strong>MODEL: {modelInfo.model.displayName}</strong>}<strong>FACT CHECK: 2-PASS</strong></div><div className="actions"><button onClick={copyAll}>Copy All</button><button onClick={() => exportBrief()}>Download DOCX</button><button onClick={runGeneration} disabled={busy}>Regenerate All</button></div></div><div className="chits">{chits.map((chit, i) => <ChitCard key={`${chit.target}-${i}-${chit.poi}`} chit={chit} number={i + 1} onCopy={copyText} onExport={() => exportBrief([chit])} onFollowUp={() => addFollowUp(i)} onRegenerate={() => regenerateOne(i)} />)}</div></section>}
   </div>;
 }
 
@@ -267,6 +301,22 @@ const GlassRange = React.memo(function GlassRange({ name, value, info, onCommit 
     </div>
   </label>;
 });
+
+
+function ResearchNotesWidget({ notes, setNotes, onGuideFile }) {
+  const update = (key, value) => setNotes({ ...notes, [key]: value });
+  return <div className="modelBox" onFocus={() => {}}><h2>Research Notes</h2><label>Extra Notes<textarea value={notes.extraNotes} onChange={(e) => update('extraNotes', e.target.value)} placeholder="Investigate treaty compliance, voting records, incidents, controversies..." /></label><label>Research Links<textarea value={notes.links} onChange={(e) => update('links', e.target.value)} placeholder="https://..." /></label><label className="backgroundPicker researchGuidePicker">Attach Background Guide<input type="file" accept=".txt,.pdf,.docx,text/plain,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" onChange={(e) => onGuideFile(e.target.files?.[0])} /></label>{notes.guideName && <small>Attached as unverified user context: {notes.guideName}</small>}<label>Freeze Date<input type="date" value={notes.freezeDate} onChange={(e) => update('freezeDate', e.target.value)} /></label><button type="button" className="modelRefreshButton" onClick={() => setNotes({ ...notes })}>Add to Research</button><p className="muted">Notes and guide claims are research leads only; they must be independently grounded and reviewed.</p></div>;
+}
+
+function AIWidgets({ modelCatalog, manualModelId, setManualModelId, reviewModelId, setReviewModelId, researchThinking, setResearchThinking, reviewThinking, setReviewThinking, researchMode, setResearchMode, extensiveLegalities, setExtensiveLegalities, onRunResearch, researchStatus, reviewStatus, busy }) {
+  const models = modelCatalog?.compatible || [];
+  return <><div className="modelBox" onFocus={() => {}}><h2>Research AI</h2><label>Model<select value={manualModelId} onChange={(e) => setManualModelId(e.target.value)}>{models.map((m) => <option key={m.id} value={m.id}>{m.displayName}</option>)}</select></label><label>Research Mode<select value={researchMode} onChange={(e) => setResearchMode(e.target.value)}><option>QUICK</option><option>STANDARD</option><option>DEEP</option><option>EXTENSIVE</option></select></label><label>Thinking<select value={researchThinking} onChange={(e) => setResearchThinking(e.target.value)}>{THINKING_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}</select></label><div className="row"><label className="check"><input type="checkbox" checked readOnly /> Google Search</label><label className="check"><input type="checkbox" checked readOnly /> Source extraction</label></div><label className="check switchField"><input type="checkbox" checked={extensiveLegalities} onChange={(e) => setExtensiveLegalities(e.target.checked)} /><span className="glassSwitch" aria-hidden="true"><i /></span><span>Extensive Legalities</span></label><button type="button" className="modelRefreshButton" onClick={onRunResearch} disabled={busy}>Run Research</button><StatusCounts status={researchStatus} /></div><div className="modelBox" onFocus={() => {}}><h2>Review AI</h2><label>Model<select value={reviewModelId} onChange={(e) => setReviewModelId(e.target.value)}>{models.map((m) => <option key={m.id} value={m.id}>{m.displayName}</option>)}</select></label><label>Thinking<select value={reviewThinking} onChange={(e) => setReviewThinking(e.target.value)}>{THINKING_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}</select></label><label>Review mode<select value="Source Verification" readOnly><option>Source Verification</option></select></label><button type="button" className="modelRefreshButton" onClick={onRunResearch} disabled={busy}>Review Sources</button><StatusCounts status={reviewStatus} /></div></>;
+}
+
+function StatusCounts({ status }) {
+  const c = status?.counts || {};
+  return <div className="modelStatus"><b>Status: {status?.label || 'Waiting'}</b>{Object.entries(c).map(([k, v]) => <small key={k}>{k}: {v}</small>)}</div>;
+}
 
 function ModelStatus({ modelInfo, modelCatalog, modelMode }) {
   const active = modelInfo?.model || modelCatalog?.compatible?.[0];

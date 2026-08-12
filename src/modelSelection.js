@@ -4,15 +4,8 @@ export const MODEL_SELECTION_MODES = {
   MANUAL: 'manual',
 };
 
-export const PREFERRED_MODELS = [
-  { id: 'gemini-3.1-pro-preview', priority: 100, tier: 'S', reason: 'Highest-quality complex reasoning' },
-  { id: 'gemini-3.6-flash', priority: 95, tier: 'S', reason: 'Excellent reasoning with strong speed' },
-  { id: 'gemini-3.5-flash', priority: 90, tier: 'A', reason: 'Strong general reasoning' },
-  { id: 'gemini-2.5-pro', priority: 88, tier: 'A', reason: 'Strong complex reasoning' },
-  { id: 'gemini-2.5-flash', priority: 80, tier: 'B', reason: 'Strong price-performance and reasoning' },
-  { id: 'gemini-3.1-flash-lite', priority: 60, tier: 'C', reason: 'Fast fallback' },
-  { id: 'gemini-3.5-flash-lite', priority: 55, tier: 'C', reason: 'High-throughput fallback' },
-];
+export const PREFERRED_MODELS = [];
+
 
 const PREFERENCE_BY_ID = new Map(PREFERRED_MODELS.map((item) => [item.id, item]));
 const INCOMPATIBLE_NAME = /(embedding|embed|imagen|image|vision|tts|audio|aqa|live|veo|chirp|preview-image)/i;
