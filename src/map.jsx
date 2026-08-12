@@ -27,7 +27,7 @@ function normalizeCountry(geo) {
   return byId || byName || { iso: String(geo.id), name: geo.properties.name };
 }
 
-export function WorldMap({ selected, setSelected, opposition = [], setOpposition, portfolio, onSelectionAction, onUndo, canUndo }) {
+export function WorldMap({ portfolio, setPortfolio, opposition = [], setOpposition, onSelectionAction, onUndo, canUndo }) {
   const [tooltip, setTooltip] = useState(null);
   const tooltipFrame = useRef(0);
   const [view, setView] = useState({ scale: 1, x: 0, y: 0 });
@@ -39,13 +39,12 @@ export function WorldMap({ selected, setSelected, opposition = [], setOpposition
     const path = geoPath(projection);
     return fc.features.map((geo) => ({ ...normalizeCountry(geo), d: path(geo) })).filter((c) => c.d && c.iso !== '010');
   }, []);
-  const selectedIso = new Set(selected.map((c) => c.iso));
   const oppositionIso = new Set(opposition.map((c) => c.iso));
   const portfolioText = portfolio.trim().toLowerCase();
   const applyTransform = useCallback((nextView) => {
     mapGroupRef.current?.setAttribute('transform', `translate(${nextView.x} ${nextView.y}) scale(${nextView.scale})`);
   }, []);
-  const toggle = (country, role = 'target') => {
+  const toggle = (country, role = 'portfolio') => {
     if (dragRef.current.moved) return;
     const entry = { iso: country.iso, iso3: country.iso, name: country.name };
     if (role === 'opposition' && setOpposition) {
@@ -54,9 +53,7 @@ export function WorldMap({ selected, setSelected, opposition = [], setOpposition
       onSelectionAction?.({ role: 'opposition', action: exists ? 'remove' : 'add', country: entry });
       return;
     }
-    const exists = selectedIso.has(country.iso);
-    setSelected(exists ? selected.filter((c) => c.iso !== country.iso) : [...selected, entry]);
-    onSelectionAction?.({ role: 'target', action: exists ? 'remove' : 'add', country: entry });
+    setPortfolio?.(entry);
   };
   const moveTooltip = useCallback((event, country) => {
     const { offsetX, offsetY } = event.nativeEvent;
@@ -97,16 +94,15 @@ export function WorldMap({ selected, setSelected, opposition = [], setOpposition
   }, [applyTransform, view.scale]);
 
   return <div className="mapWrap">
-    <div className="mapTools"><button type="button" onClick={() => setView((v) => ({ ...v, scale: Math.min(3, v.scale + 0.25) }))}>Zoom +</button><button type="button" onClick={() => setView((v) => ({ ...v, scale: Math.max(1, v.scale - 0.25) }))}>Zoom −</button><button type="button" onClick={() => setView({ scale: 1, x: 0, y: 0 })}>Reset</button><button type="button" onClick={onUndo} disabled={!canUndo}>Undo</button><button type="button" onClick={() => setSelected([])}>Clear targets</button></div>
-    <p className="mapLegend">Left click = Target · Right click = Opposition</p><svg className="pannableMap" viewBox="0 0 980 520" role="img" aria-label="Interactive real world map from Natural Earth geometry via world-atlas" onContextMenu={(e) => e.preventDefault()} onPointerDown={beginPan} onPointerMove={movePan} onPointerUp={endPan} onPointerCancel={endPan}>
+    <div className="mapTools"><button type="button" onClick={() => setView((v) => ({ ...v, scale: Math.min(3, v.scale + 0.25) }))}>Zoom +</button><button type="button" onClick={() => setView((v) => ({ ...v, scale: Math.max(1, v.scale - 0.25) }))}>Zoom −</button><button type="button" onClick={() => setView({ scale: 1, x: 0, y: 0 })}>Reset</button><button type="button" onClick={onUndo} disabled={!canUndo}>Undo</button><button type="button" onClick={() => setOpposition?.([])}>Clear opposition</button></div>
+    <p className="mapLegend">Left click = Portfolio · Right click = Opposition</p><svg className="pannableMap" viewBox="0 0 980 520" role="img" aria-label="Interactive real world map from Natural Earth geometry via world-atlas" onContextMenu={(e) => e.preventDefault()} onPointerDown={beginPan} onPointerMove={movePan} onPointerUp={endPan} onPointerCancel={endPan}>
       <defs><filter id="glow"><feGaussianBlur stdDeviation="3" result="blur" /><feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge></filter></defs>
       <rect className="ocean" width="980" height="520" />
       <g ref={mapGroupRef} transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}>
       {countries.map((country) => {
         const isPortfolio = portfolioText && (country.iso.toLowerCase() === portfolioText || country.name.toLowerCase() === portfolioText);
-        const isSelected = selectedIso.has(country.iso);
         const isOpposition = oppositionIso.has(country.iso);
-        return <path key={`${country.iso}-${country.name}`} tabIndex="0" d={country.d} data-iso={country.iso} className={`country ${isSelected ? 'selected' : ''} ${isOpposition ? 'opposition' : ''} ${isPortfolio ? 'portfolio' : ''} ${isPortfolio && isSelected ? 'selfTarget' : ''}`} onClick={() => toggle(country, 'target')} onContextMenu={(e) => { e.preventDefault(); toggle(country, 'opposition'); }} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') toggle(country); }} onMouseMove={(e) => moveTooltip(e, country)} onMouseLeave={hideTooltip}><title>{country.name} · {country.iso}</title></path>;
+        return <path key={`${country.iso}-${country.name}`} tabIndex="0" d={country.d} data-iso={country.iso} className={`country ${isOpposition ? 'opposition' : ''} ${isPortfolio ? 'portfolio selected' : ''}`} onClick={() => toggle(country, 'portfolio')} onContextMenu={(e) => { e.preventDefault(); toggle(country, 'opposition'); }} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') toggle(country); }} onMouseMove={(e) => moveTooltip(e, country)} onMouseLeave={hideTooltip}><title>{country.name} · {country.iso}</title></path>;
       })}
       </g>
     </svg>

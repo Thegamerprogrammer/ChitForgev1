@@ -52,6 +52,8 @@ export async function retrieveSource(source, { timeoutMs = 10000 } = {}) {
   finally { clearTimeout(timer); }
 }
 
+function extractUrls(text = '') { return [...String(text).matchAll(/https?:\/\/[^\s,]+/g)].map((m) => m[0].replace(/[).;]+$/, '')); }
+
 export async function runResearch({ apiKey, modelId, agenda, countries = [], notes = {}, researchMode = 'STANDARD', thinking = 'AUTO', extensiveLegalities = false, onProgress } = {}) {
   if (!apiKey?.trim()) throw new Error('Missing Gemini API key.');
   if (!modelId) throw new Error('Select an available Research AI model.');
@@ -64,6 +66,11 @@ export async function runResearch({ apiKey, modelId, agenda, countries = [], not
     return base.slice(0, researchMode === 'QUICK' ? 1 : researchMode === 'DEEP' ? 3 : researchMode === 'EXTENSIVE' ? 4 : 2).map((query) => ({ query, country, agenda, freezeDate: notes.freezeDate, researchMode }));
   });
   const allSources = [];
+  const userLinkSources = extractUrls(notes.links).map((url, index) => ({ id: `user-url-${index + 1}`, title: 'User supplied research link', url, domain: domainFromUrl(url), publicationDate: '', sourceType: 'USER_SUPPLIED_URL', searchQuery: 'USER_RESEARCH_LINK', groundingMetadata: null, rawGroundingMetadata: { userSupplied: true, originalUrl: url }, retrievedText: '', relevantEvidence: '', verificationStatus: 'PENDING', confidence: 0, claimIds: [] }));
+  if (userLinkSources.length) {
+    onProgress?.({ stage: 'Inspecting research links', detail: `${userLinkSources.length} user URL(s) supplied.`, counts: { sourcesFound: userLinkSources.length } });
+    allSources.push(...await Promise.all(userLinkSources.map((s) => retrieveSource(s))));
+  }
   for (const task of tasks) {
     const key = makeCacheKey(task); enqueue('research', { model: modelId, country: task.country?.name, taskType: 'google_search_grounding', query: task.query });
     if (researchCache.has(key)) { allSources.push(...researchCache.get(key)); continue; }
