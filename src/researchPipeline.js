@@ -2,9 +2,13 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { domainFromUrl } from './sourceValidation.js';
 
 export const REVIEW_STATUSES = ['VERIFIED', 'REPORTED', 'DISPUTED', 'UNSUPPORTED', 'UNAVAILABLE'];
+export const BACKGROUND_BRIEF_SCHEMA = { type: 'object', properties: { agendaSummary: { type: 'string' }, keyIssues: { type: 'array', items: { type: 'string' } }, keyActors: { type: 'array', items: { type: 'string' } }, keyCountries: { type: 'array', items: { type: 'string' } }, importantEvents: { type: 'array', items: { type: 'string' } }, legalTopics: { type: 'array', items: { type: 'string' } }, economicTopics: { type: 'array', items: { type: 'string' } }, politicalTopics: { type: 'array', items: { type: 'string' } }, terminology: { type: 'array', items: { type: 'string' } }, claimsToVerify: { type: 'array', items: { type: 'string' } }, researchPriorities: { type: 'array', items: { type: 'string' } } } };
+export const RESEARCH_BRIEF_SCHEMA = { type: 'object', required: ['brief','claims','sources','agendaFindings'], properties: { brief: { type: 'string' }, claims: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, claim: { type: 'string' }, evidence: { type: 'string' }, sourceIds: { type: 'array', items: { type: 'string' } }, urls: { type: 'array', items: { type: 'string' } } } } }, sources: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, url: { type: 'string' }, title: { type: 'string' } } } }, agendaFindings: { type: 'array', items: { type: 'string' } } } };
+export const POI_REVIEW_SCHEMA = { type: 'object', required: ['reviews'], properties: { reviews: { type: 'array', items: { type: 'object', properties: { poiId: { type: 'string' }, citationValid: { type: 'boolean' }, sourceValid: { type: 'boolean' }, claimSupported: { type: 'boolean' }, verbatimValid: { type: 'string' }, freezeDateValid: { type: 'boolean' }, verdict: { type: 'string' }, corrections: { type: 'string' }, evidence: { type: 'string' }, sourceUrl: { type: 'string' } } } } } };
 export const THINKING_MODES = [
   { id: 'AUTO', label: 'Auto' },
   { id: 'MINIMAL', label: 'Minimal', value: ThinkingLevel.MINIMAL },
+  { id: 'LOW', label: 'Low', value: ThinkingLevel.LOW },
   { id: 'MEDIUM', label: 'Medium', value: ThinkingLevel.MEDIUM },
   { id: 'HIGH', label: 'High', value: ThinkingLevel.HIGH },
 ];
@@ -13,10 +17,44 @@ const queueState = { research: [], review: [], poi: [] };
 
 function client(apiKey) { return new GoogleGenAI({ apiKey }); }
 function normalizeQuery(value) { return String(value || '').toLowerCase().replace(/\s+/g, ' ').trim(); }
-function thinkingConfig(mode) { const match = THINKING_MODES.find((item) => item.id === mode); return match?.value ? { thinkingLevel: match.value } : undefined; }
+export function thinkingConfig(mode) { const match = THINKING_MODES.find((item) => item.id === mode); return match?.value ? { thinkingLevel: match.value } : undefined; }
 function makeCacheKey(task) { return JSON.stringify({ q: normalizeQuery(task.query), country: task.country?.iso || task.country?.name, agenda: task.agenda, freezeDate: task.freezeDate, mode: task.researchMode }); }
 function enqueue(kind, job) { const record = { priority: 0, status: 'queued', retryCount: 0, timestamp: Date.now(), estimatedCost: 1, ...job }; queueState[kind].push(record); return record; }
 function extractText(interaction) { return interaction?.text || interaction?.output_text || interaction?.outputText || interaction?.candidates?.[0]?.content?.parts?.map((part) => part.text || '').join('\n') || (interaction?.outputs || []).filter((o) => o.type === 'text').map((o) => o.text).join('\n') || ''; }
+
+
+function clampCount(mode, base) { return mode === 'EXTENSIVE' ? base + 5 : mode === 'DEEP' ? base + 3 : base; }
+function wordsFromNotes(text = '') { return String(text).split(/[^A-Za-z0-9-]+/).filter((w) => w.length > 4).slice(0, 10); }
+function freezeInstruction(freezeDate) { return freezeDate ? `Only use sources/events published or occurring on or before ${freezeDate}. Add before:${freezeDate} where useful.` : 'No freeze date was supplied; do not apply arbitrary date filtering.'; }
+export async function analyzeBackgroundGuide({ apiKey, modelId, agenda, notes = {}, freezeDate, onProgress } = {}) {
+  if (!notes.guideText?.trim()) return null;
+  onProgress?.({ stage: 'ANALYZING BACKGROUND GUIDE', detail: 'Analyzing background guide with lightweight Gemini pass.', done: 0, total: 1 });
+  const ai = client(apiKey);
+  const interaction = await ai.models.generateContent({ model: modelId, contents: `Return JSON only. Extract a concise background brief. The guide is an unverified lead, not authority. ${freezeInstruction(freezeDate)}\nAGENDA: ${agenda}\nGUIDE: ${notes.guideText.slice(0, 18000)}`, config: { responseMimeType: 'application/json', responseSchema: BACKGROUND_BRIEF_SCHEMA, temperature: 0.1 } });
+  try { return JSON.parse(extractText(interaction)); } catch { return { agendaSummary: notes.guideText.slice(0, 800), keyIssues: [], keyActors: [], keyCountries: [], importantEvents: [], legalTopics: [], economicTopics: [], politicalTopics: [], terminology: [], claimsToVerify: [], researchPriorities: [] }; }
+}
+export function buildQueryPlan({ agenda, portfolioCountry, countries = [], targetCountries = '', backgroundBrief, notes = {}, sliders = {}, poiTypes = ['AUTO'], researchMode = 'STANDARD', extensiveLegalities = false } = {}) {
+  const targets = countries.length ? countries : [{ name: 'Global', iso: 'GLOBAL' }];
+  const type = poiTypes.join(' '); const leadTerms = [...wordsFromNotes(notes.extraNotes), ...(backgroundBrief?.researchPriorities || []), ...(backgroundBrief?.claimsToVerify || [])].slice(0, 8).join(' ');
+  return targets.flatMap((country) => {
+    const c = country.name; const base = [
+      `${c} ${agenda} official position UN vote treaty implementation`,
+      `${c} ${agenda} IMF World Bank UN government report`,
+      `${portfolioCountry} ${c} ${agenda} diplomatic policy contradiction`,
+    ];
+    if (targetCountries) base.push(`${c} ${targetCountries} ${agenda} official dispute source`);
+    if (leadTerms) base.push(`${c} ${agenda} ${leadTerms} verify`);
+    if ((sliders.controversy || 0) >= 45) base.push(`${c} ${agenda} controversy allegation investigation criticism Reuters AP BBC`);
+    if ((sliders.controversy || 0) >= 75) base.push(`${c} ${agenda} scandal dispute contradiction historical incident accountability`);
+    if ((sliders.aggression || 0) >= 45) base.push(`${c} ${agenda} policy failure contradiction accountability legal inconsistency`);
+    if ((sliders.diplomacy || 0) >= 60) base.push(`${c} ${agenda} multilateral cooperation joint statement UN consensus constructive solution`);
+    if (/LEGAL|TREATY|OBLIGATION/i.test(type) || extensiveLegalities) base.push(`${c} ${agenda} UN Charter treaty ratification ICJ sanctions national legislation official legal opinion`);
+    if (/FINANCIAL|DEBT|ECONOMIC/i.test(type)) base.push(`${c} ${agenda} debt lending financing creditor transparency IMF World Bank`);
+    return base.slice(0, clampCount(researchMode, 3)).map((query) => ({ query: notes.freezeDate ? `${query} before:${notes.freezeDate}` : query, country, agenda, freezeDate: notes.freezeDate, researchMode }));
+  });
+}
+function dedupeSources(sources) { const seen = new Set(); return sources.filter((s, i) => { const key = (s.url || '').replace(/[#?].*$/, '').toLowerCase(); if (!key || seen.has(key)) return false; seen.add(key); s.id = s.id || `src-${i+1}`; return true; }); }
+function sourceBeforeFreeze(source, freezeDate) { if (!freezeDate || !source.publicationDate) return true; return String(source.publicationDate).slice(0,10) <= freezeDate; }
 
 export function getQueueSnapshot() { return JSON.parse(JSON.stringify(queueState)); }
 
@@ -67,36 +105,36 @@ export async function retrieveSource(source, { timeoutMs = 10000 } = {}) {
 
 function extractUrls(text = '') { return [...String(text).matchAll(/https?:\/\/[^\s,]+/g)].map((m) => m[0].replace(/[).;]+$/, '')); }
 
-export async function runResearch({ apiKey, modelId, agenda, countries = [], notes = {}, researchMode = 'STANDARD', thinking = 'AUTO', extensiveLegalities = false, onProgress } = {}) {
+export async function runResearch({ apiKey, modelId, agenda, portfolioCountry = '', countries = [], targetCountries = '', notes = {}, researchMode = 'STANDARD', thinking = 'AUTO', extensiveLegalities = false, sliders = {}, poiTypes = ['AUTO'], onProgress } = {}) {
   if (!apiKey?.trim()) throw new Error('Missing Gemini API key.');
   if (!modelId) throw new Error('Select an available Research AI model.');
   const ai = client(apiKey);
-  const tasks = (countries.length ? countries : [{ name: 'Global', iso: 'GLOBAL' }]).flatMap((country) => {
-    const base = [`${country.name} ${agenda} official sources voting records treaty controversies`, `${country.name} ${agenda} UN resolutions official investigation sanctions court decision`];
-    if (notes.extraNotes) base.push(`${country.name} ${agenda} verify user research note ${notes.extraNotes.slice(0, 300)}`);
-    if (notes.links) base.push(`${country.name} ${agenda} corroborate user supplied URL claims ${notes.links.slice(0, 300)}`);
-    if (extensiveLegalities) base.push(`${country.name} ${agenda} UN Charter treaty articles ICJ WTO sanctions official legal finding`);
-    return base.slice(0, researchMode === 'QUICK' ? 1 : researchMode === 'DEEP' ? 3 : researchMode === 'EXTENSIVE' ? 4 : 2).map((query) => ({ query, country, agenda, freezeDate: notes.freezeDate, researchMode }));
-  });
+  const backgroundBrief = await analyzeBackgroundGuide({ apiKey, modelId, agenda, notes, freezeDate: notes.freezeDate, onProgress });
+  onProgress?.({ stage: 'PREPARING RESEARCH', detail: 'Planning targeted searches from agenda, countries, sliders, notes, links, guide, and freeze date.', done: 0, total: 1 });
+  const tasks = buildQueryPlan({ agenda, portfolioCountry, countries, targetCountries, backgroundBrief, notes, sliders, poiTypes, researchMode, extensiveLegalities });
   const allSources = [];
   const userLinkSources = extractUrls(notes.links).map((url, index) => ({ id: `user-url-${index + 1}`, title: 'User supplied research link', url, domain: domainFromUrl(url), publicationDate: '', sourceType: 'USER_SUPPLIED_URL', searchQuery: 'USER_RESEARCH_LINK', groundingMetadata: null, rawGroundingMetadata: { userSupplied: true, originalUrl: url }, retrievedText: '', relevantEvidence: '', verificationStatus: 'PENDING', confidence: 0, claimIds: [] }));
   if (userLinkSources.length) {
-    onProgress?.({ stage: 'Inspecting research links', detail: `${userLinkSources.length} user URL(s) supplied.`, counts: { sourcesFound: userLinkSources.length } });
+    onProgress?.({ stage: 'PREPARING RESEARCH', detail: `${userLinkSources.length} user URL(s) supplied as leads.`, counts: { sourcesFound: userLinkSources.length } });
     allSources.push(...await Promise.all(userLinkSources.map((s) => retrieveSource(s))));
   }
   for (const task of tasks) {
     const key = makeCacheKey(task); enqueue('research', { model: modelId, country: task.country?.name, taskType: 'google_search_grounding', query: task.query });
     if (researchCache.has(key)) { allSources.push(...researchCache.get(key)); continue; }
-    onProgress?.({ stage: 'Searching', detail: task.query, counts: { sourcesFound: allSources.length } });
-    const interaction = await ai.models.generateContent({ model: modelId, contents: `Use Google Search grounding to find verifiable sources. Return concise claims only; URLs must come from citation annotations, not model prose. Agenda: ${agenda}. Query intent: ${task.query}. User notes are unverified leads: ${notes.extraNotes || 'none'}. Freeze date: ${notes.freezeDate || 'none'}.`, config: { tools: [{ googleSearch: {} }], temperature: 0.2, ...(thinkingConfig(thinking) ? { thinkingConfig: thinkingConfig(thinking) } : {}) } });
-    console.debug('[ChitForge] grounding result received', { modelId, query: task.query, stepCount: interaction.steps?.length, outputLength: extractText(interaction).length });
+    onProgress?.({ stage: 'SEARCHING SOURCES', detail: task.query, counts: { sourcesFound: allSources.length } });
+    const interaction = await ai.models.generateContent({ model: modelId, contents: `Use Google Search grounding for this exact research intent. URLs must originate only from grounding metadata, never prose. Prioritize UN, governments, treaties, courts, IMF, World Bank, WTO, regional bodies, academic sources, Reuters/AP/BBC, reputable NGOs/think tanks. ${freezeInstruction(notes.freezeDate)}\nAGENDA: ${agenda}\nPORTFOLIO: ${portfolioCountry}\nTARGET COUNTRY: ${task.country?.name}\nQUERY INTENT: ${task.query}\nUSER NOTES ARE UNVERIFIED LEADS: ${notes.extraNotes || 'none'}\nBACKGROUND BRIEF LEADS: ${JSON.stringify(backgroundBrief || {})}`, config: { tools: [{ googleSearch: {} }], temperature: 0.2, ...(thinkingConfig(thinking) ? { thinkingConfig: thinkingConfig(thinking) } : {}) } });
     const grounded = extractGroundedSources(interaction, task.query).map((s) => ({ ...s, modelText: extractText(interaction) }));
-    if (!grounded.length) throw new Error('Search unavailable / retry required: empty grounding metadata.');
+    if (!grounded.length) continue;
     const retrieved = await Promise.all(grounded.map((s) => retrieveSource(s)));
     researchCache.set(key, retrieved); allSources.push(...retrieved);
-    onProgress?.({ stage: 'Sources retrieved', detail: `${retrieved.length} grounded URL(s) retrieved.`, counts: { sourcesFound: allSources.length, sourcesRetrieved: allSources.filter((s) => s.verificationStatus === 'RETRIEVED').length } });
   }
-  return { sources: allSources, rawQueue: getQueueSnapshot() };
+  onProgress?.({ stage: 'FILTERING FREEZE DATE', detail: notes.freezeDate ? `Removing post-freeze sources after ${notes.freezeDate}.` : 'No freeze date supplied; skipping date filtering.', counts: { sourcesFound: allSources.length } });
+  const sources = dedupeSources(allSources).filter((source) => sourceBeforeFreeze(source, notes.freezeDate));
+  onProgress?.({ stage: 'BUILDING RESEARCH BRIEF', detail: 'Synthesizing evidence-backed research brief from retrieved sources only.', counts: { sourcesFound: sources.length } });
+  const sourcePacket = sources.slice(0, 40).map((s) => ({ id: s.id, title: s.title, url: s.url, domain: s.domain, searchQuery: s.searchQuery, retrievedText: (s.retrievedText || s.relevantEvidence || '').slice(0, 1800) }));
+  const briefInteraction = await ai.models.generateContent({ model: modelId, contents: `Return JSON only. Build an agenda-specific research brief. Every important claim must cite source ids/URLs from the provided retrieved sources. Never invent URLs. User notes and background guide are leads only. ${freezeInstruction(notes.freezeDate)}\nCONTEXT: ${JSON.stringify({ agenda, portfolioCountry, targetCountries, sliders, poiTypes, researchMode, extensiveLegalities, backgroundBrief, userNotes: notes.extraNotes })}\nRETRIEVED SOURCES: ${JSON.stringify(sourcePacket)}`, config: { responseMimeType: 'application/json', responseSchema: RESEARCH_BRIEF_SCHEMA, temperature: 0.15, ...(thinkingConfig(thinking) ? { thinkingConfig: thinkingConfig(thinking) } : {}) } });
+  let brief; try { brief = JSON.parse(extractText(briefInteraction)); } catch { brief = { brief: 'Research brief unavailable; use retrieved sources directly.', claims: [], sources: sourcePacket.map(({id,url,title})=>({id,url,title})), agendaFindings: [] }; }
+  return { backgroundBrief, researchBrief: brief, sources, queryPlan: tasks, rawQueue: getQueueSnapshot() };
 }
 
 export async function runReview({ apiKey, modelId, sources = [], agenda, notes = {}, thinking = 'AUTO', onProgress } = {}) {

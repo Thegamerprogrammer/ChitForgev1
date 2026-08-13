@@ -1,19 +1,25 @@
-import { callGemini, callFactCheck, repairJsonWithGemini, GeminiError, CHITFORGE_RESPONSE_SCHEMA, FOLLOW_UP_RESPONSE_SCHEMA } from './gemini.js';
+import { callGemini, callFactCheck, repairJsonWithGemini, GeminiError, CHITFORGE_RESPONSE_SCHEMA, FOLLOW_UP_RESPONSE_SCHEMA, discoverGeminiModels, pickModel } from './gemini.js';
+import { runResearch, runReview, thinkingConfig } from './researchPipeline.js';
 import { findDuplicatePoiIndexes } from './validation.js';
 import { toInternalMission, validateInternalMission, extractJson } from './responseParser.js';
 import { applyFactCheckToSources, validateSources } from './sourceValidation.js';
 
-export async function generateMission({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount, poiTypes = ['AUTO'], researchNotes = {}, perCountryPoiCounts = null, chitsPerCountry = null, onProgress, modelSelection }) {
+export async function generateMission({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount, poiTypes = ['AUTO'], researchNotes = {}, perCountryPoiCounts = null, onProgress, modelSelection, researchModelSelection, reviewModelSelection, researchMode = 'STANDARD', researchThinking = 'AUTO', poiThinking = 'AUTO', reviewThinking = 'AUTO', extensiveLegalities = false }) {
   onProgress?.({ stage: 'INITIALIZING', detail: 'Initializing ChitForge synthesis engine.', done: 0, total: poiCount });
   onProgress?.({ stage: 'READING AGENDA', detail: 'Reading committee, agenda and portfolio inputs.', done: 0, total: poiCount });
+  const targetCountries = researchNotes.targetCountries || '';
+  const discovered = await discoverGeminiModels(form.apiKey);
+  const researchModel = pickModel(discovered.compatible, researchModelSelection?.modelMode, researchModelSelection?.manualModelId) || discovered.compatible[0];
+  const reviewModel = pickModel(discovered.compatible, reviewModelSelection?.modelMode, reviewModelSelection?.manualModelId) || discovered.compatible[0];
+  const research = await runResearch({ apiKey: form.apiKey, modelId: researchModel?.id, agenda: form.agenda, portfolioCountry: form.portfolio, countries: selectedTargets, targetCountries, notes: researchNotes, researchMode, thinking: researchThinking, extensiveLegalities, sliders, poiTypes, onProgress });
   const batchSize = Math.min(25, poiCount);
-  const prompt = buildMissionPrompt({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount: batchSize, poiTypes, researchNotes, perCountryPoiCounts, chitsPerCountry, batchContext: poiCount > batchSize ? `Batch 1 requesting ${batchSize} of global cap ${poiCount}.` : '' });
+  const prompt = buildMissionPrompt({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount: batchSize, poiTypes, researchNotes, perCountryPoiCounts, batchContext: poiCount > batchSize ? `Batch 1 requesting ${batchSize} of global cap ${poiCount}.` : '', research });
   onProgress?.({ stage: 'ANALYZING PORTFOLIO', detail: 'Analyzing portfolio foreign-policy interests.', done: 0, total: poiCount });
   onProgress?.({ stage: 'ANALYZING FOREIGN POLICY', detail: 'Mapping foreign-policy alignment and constraints.', done: 0, total: poiCount });
   onProgress?.({ stage: 'MAPPING TARGETS', detail: 'Mapping selected and global target opportunities.', done: 0, total: poiCount });
   onProgress?.({ stage: 'RESEARCHING EVIDENCE', detail: 'Requesting traceable source-backed evidence.', done: 0, total: poiCount });
   onProgress?.({ stage: 'ANALYZING LEGAL FRAMEWORKS', detail: 'Separating legal obligations from political commitments.', done: 0, total: poiCount });
-  let response = await callGemini(form.apiKey, prompt, { ...modelSelection, schema: CHITFORGE_RESPONSE_SCHEMA, onModelStatus: (status) => onProgress?.({ stage: 'MAPPING TARGETS', detail: `Using ${status.model.displayName} for ${status.mode}.`, done: 0, total: poiCount }) });
+  let response = await callGemini(form.apiKey, prompt, { ...modelSelection, schema: CHITFORGE_RESPONSE_SCHEMA, thinking: thinkingConfig(poiThinking), onModelStatus: (status) => onProgress?.({ stage: 'GENERATING POIs', detail: `Using ${status.model.displayName} for ${status.mode}.`, done: 0, total: poiCount }) });
   let text = response.text;
   let mission = await recoverMission({ apiKey: form.apiKey, text, ctx: { form, sliders, includeFollowUp, poiCount, targetingMode, poiTypes, lengthInfo: lengthInfo(sliders.length) }, modelSelection, modelInfo: { primaryModel: response.model.displayName } });
   const duplicates = findDuplicatePoiIndexes(mission.chits);
@@ -26,7 +32,7 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
     const nextBatch = Math.min(25, missing);
     onProgress?.({ stage: 'GENERATING POIs', detail: `Batching ${nextBatch} additional POI(s); ${mission.chits.length}/${poiCount} complete.`, done: mission.chits.length, total: poiCount });
     const before = mission.chits.length;
-    mission = await generateMissingPois({ form, sliders, selectedTargets, targetingMode, includeFollowUp, mission, missing: nextBatch, poiCount, poiTypes, researchNotes, perCountryPoiCounts, chitsPerCountry, modelSelection });
+    mission = await generateMissingPois({ form, sliders, selectedTargets, targetingMode, includeFollowUp, mission, missing: nextBatch, poiCount, poiTypes, researchNotes, perCountryPoiCounts, modelSelection, research });
     const dupes = findDuplicatePoiIndexes(mission.chits);
     if (dupes.length) mission.chits = mission.chits.filter((_, index) => !dupes.includes(index));
     if (mission.chits.length <= before) break;
@@ -34,7 +40,11 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
   onProgress?.({ stage: 'VALIDATING STRUCTURE', detail: `${mission.chits.length}/${poiCount} usable POIs normalized. Validating source structures...`, done: mission.chits.length, total: poiCount });
   mission.chits = await Promise.all(mission.chits.map(async (poi) => ({ ...poi, evidence: await validateSources(poi.evidence || []) })));
   onProgress?.({ stage: 'CALCULATING PRESSURE', detail: 'Calculating local pressure, word count, line and speaking-time metrics.', done: mission.chits.length, total: poiCount });
-  mission = await runFactChecks({ mission, form, apiKey: form.apiKey, primaryModel: response.model, modelSelection, onProgress });
+  onProgress?.({ stage: 'REVIEWING POIs', detail: 'Review AI is verifying generated POIs against retrieved sources.', done: 0, total: mission.chits.length });
+  const sourceReview = await runReview({ apiKey: form.apiKey, modelId: reviewModel?.id, sources: research.sources, agenda: form.agenda, notes: researchNotes, thinking: reviewThinking, onProgress });
+  mission = await runFactChecks({ mission, form, apiKey: form.apiKey, primaryModel: response.model, modelSelection: reviewModelSelection || modelSelection, onProgress, research });
+  mission.chits = mission.chits.filter((poi) => poi.factCheck?.status !== 'FAILED').slice(0, poiCount);
+  mission.research = { ...research, sources: sourceReview.sources };
   return { ...mission, modelInfo: { model: response.model, factCheckModel: mission.metadata.factCheckModel, mode: response.mode, fallbackLog: response.fallbackLog } };
 }
 
@@ -83,7 +93,7 @@ async function recoverMission({ apiKey, text, ctx, modelSelection, modelInfo }) 
   throw new GeminiError("Gemini returned a response that did not match ChitForge's required format.", { category: 'schema-failure' });
 }
 
-function buildFactCheckPrompt({ form, poi, pass }) {
+function buildFactCheckPrompt({ form, poi, pass, research }) {
   const instruction = pass === 1 ? `You are ChitForge's factual verification engine. Independently verify every factual claim. Do not rewrite the POI. Classify each claim as verified, partially_verified, disputed, unverified, or false. Check dates, statistics, policies, resolutions, treaties, legal claims, institutional actions, financial claims and source relevance. Do not assume that a source proves a claim merely because it is listed.` : `Independently verify the factual and legal claims. Do not rely on another model's conclusion. Identify unsupported, exaggerated, misleading or incorrectly classified claims. Pay particular attention to legal terminology. Do not classify something as a legal violation unless the evidence actually supports that conclusion.`;
   return `${instruction}
 Return ONLY valid JSON with overallStatus (VERIFIED|MANUAL_VERIFICATION|FAILED), confidence 0-100, claims[], legalAssessment, and classificationAssessment. Check whether each source actually supports its mapped claim and whether the POI classification is evidence-driven.
@@ -95,7 +105,9 @@ LEGAL FOUNDATION: ${poi.legalFoundation}
 CLASSIFICATION: ${poi.classification}
 CLASSIFICATION REASON: ${poi.classificationReason}
 EVIDENCE: ${JSON.stringify(poi.evidence)}
-DOCUMENTED ISSUE: ${poi.documentedIssue}`;
+RETRIEVED SOURCE PACKET: ${JSON.stringify((research?.sources || []).slice(0, 50).map((s) => ({ id: s.id, url: s.url, title: s.title, retrievedText: (s.retrievedText || s.relevantEvidence || '').slice(0, 1400) })))}
+DOCUMENTED ISSUE: ${poi.documentedIssue}
+Verify citation existence, source support, verbatim wording, freeze-date validity (${research?.queryPlan?.[0]?.freezeDate || 'none'}), country relevance, and context. Unsupported POIs should be FAILED.`;
 }
 
 function normalizeFactCheck(parsed) {
@@ -110,15 +122,15 @@ function combineFactChecks(first, second) {
   return { status: 'MANUAL VERIFICATION', confidence: Math.round((first.confidence + second.confidence) / 2), claims: [...first.claims, ...second.claims], legalAssessment: first.legalAssessment, classificationAssessment: first.classificationAssessment };
 }
 
-async function runFactChecks({ mission, form, apiKey, primaryModel, modelSelection, onProgress }) {
+async function runFactChecks({ mission, form, apiKey, primaryModel, modelSelection, onProgress, research }) {
   const updated = []; let factCheckModel = '';
   for (let i = 0; i < mission.chits.length; i += 1) {
     const poi = mission.chits[i];
     onProgress?.({ stage: 'FACT CHECK PASS 1', detail: `Fact-check pass 1 for POI ${i + 1}/${mission.chits.length}.`, done: i, total: mission.chits.length });
     try {
-      const first = await callFactCheck(apiKey, buildFactCheckPrompt({ form, poi, pass: 1 }), { primaryModelId: primaryModel.id, modelSelection });
+      const first = await callFactCheck(apiKey, buildFactCheckPrompt({ form, poi, pass: 1, research }), { primaryModelId: primaryModel.id, modelSelection });
       onProgress?.({ stage: 'FACT CHECK PASS 2', detail: `Fact-check pass 2 for POI ${i + 1}/${mission.chits.length}.`, done: i, total: mission.chits.length });
-      const second = await callFactCheck(apiKey, buildFactCheckPrompt({ form, poi, pass: 2 }), { primaryModelId: primaryModel.id, modelSelection });
+      const second = await callFactCheck(apiKey, buildFactCheckPrompt({ form, poi, pass: 2, research }), { primaryModelId: primaryModel.id, modelSelection });
       factCheckModel = second.model.displayName;
       { const combined = combineFactChecks(normalizeFactCheck(extractJson(first.text)), normalizeFactCheck(extractJson(second.text))); updated.push({ ...poi, factCheck: combined, evidence: applyFactCheckToSources(poi.evidence || [], combined) }); }
     } catch {
@@ -137,7 +149,7 @@ export function lengthInfo(length) { return band(length, [[10, { lines: '≈ 1 l
 function aggressionInstruction(value) { return band(value, [[10, 'Use a calm, neutral question with minimal confrontation.'], [30, 'Use a mild challenge that asks for a clear policy explanation.'], [50, 'Use a firm challenge and clearly expose the relevant disagreement.'], [70, 'Use strong direct wording and pressure; ask how the delegation can justify the contradiction.'], [85, 'Use very aggressive but MUN-usable wording. Lead into the contradiction and give little room for vague answers.'], [100, 'Use maximum directness. Lead with the strongest verified contradiction, remove unnecessary diplomatic cushioning, end with a direct challenge, and do not soften the wording. Do not use insults or unsupported accusations.']]); }
 function controversyInstruction(value) { return band(value, [[10, 'Use a normal policy disagreement only.'], [30, 'Use a minor documented inconsistency if available.'], [50, 'Use a clear policy contradiction tied to the agenda.'], [70, 'Use a serious documented contradiction, commitment gap, vote, dispute, or implementation failure.'], [85, 'Prioritize major verified controversies, commitment failures, policy-practice gaps, legal disputes, or financial inconsistencies.'], [100, 'Search for the strongest relevant VERIFIED pressure point available: broken commitments, conflicting statements, voting contradictions, legal disputes, implementation failures, or financial inconsistencies. Never manufacture or exaggerate controversy.']]); }
 function diplomacyInstruction(value) { return band(value, [[10, 'Use blunt, direct wording. Do not add diplomatic cushioning.'], [30, 'Use very direct MUN wording with minimal restraint.'], [50, 'Use normal MUN language with moderate diplomatic restraint.'], [70, 'Use formal language while preserving pressure.'], [85, 'Use highly diplomatic polish without weakening the challenge.'], [100, 'Use maximum diplomatic polish, but preserve the same substantive pressure and direct question. High diplomacy does not reduce pressure.']]); }
-export function buildMissionPrompt({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount, poiTypes = ['AUTO'], researchNotes = {}, perCountryPoiCounts = null, chitsPerCountry = null, batchContext = '' }) {
+export function buildMissionPrompt({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount, poiTypes = ['AUTO'], researchNotes = {}, perCountryPoiCounts = null, batchContext = '', research = null }) {
   const manualTargets = selectedTargets.map((c) => `${c.name} (${c.iso})`).join(', ') || 'NONE — target countries are optional; identify useful targets globally if target mode allows.';
   const info = lengthInfo(sliders.length);
   return `COMMITTEE:
@@ -185,18 +197,25 @@ ${poiTypes.join(', ')}
 OPTIONAL POIs PER COUNTRY:
 ${perCountryPoiCounts ? JSON.stringify(perCountryPoiCounts) : 'EMPTY — no per-country POI quota; total POI limit controls output.'}
 
-OPTIONAL CHITS PER COUNTRY:
-${chitsPerCountry ? `${chitsPerCountry} per opposition country where evidence allows` : 'EMPTY — no per-country chit quota.'}
-
 BATCHING CONTEXT:
 ${batchContext || 'Single bounded request under batch limit.'}
 
 RESEARCH NOTES / LINKS / BACKGROUND GUIDE CONTEXT (UNVERIFIED LEADS ONLY):
 Extra notes: ${researchNotes.extraNotes || 'NONE'}
+Target countries (text only): ${researchNotes.targetCountries || 'NONE'}
 Research links: ${researchNotes.links || 'NONE'}
 Background guide file: ${researchNotes.guideName || 'NONE'}
 Background guide text excerpt: ${(researchNotes.guideText || '').slice(0, 3000) || 'NONE'}
 Freeze date: ${researchNotes.freezeDate || 'NONE'}
+
+BACKGROUND BRIEF (UNVERIFIED GUIDE ANALYSIS):
+${JSON.stringify(research?.backgroundBrief || null)}
+
+EVIDENCE-BACKED RESEARCH BRIEF FROM RETRIEVED SOURCES:
+${JSON.stringify(research?.researchBrief || null)}
+
+TRUSTED RETRIEVED SOURCE PACKET (only URLs in this packet may be cited):
+${JSON.stringify((research?.sources || []).slice(0, 45).map((src) => ({ id: src.id, title: src.title, url: src.url, domain: src.domain, publicationDate: src.publicationDate, searchQuery: src.searchQuery, relevantEvidence: (src.retrievedText || src.relevantEvidence || '').slice(0, 1400), verificationStatus: src.verificationStatus })))}
 
 You are an expert competitive Model United Nations strategist. User notes, research links, and background guide text are leads only; independently verify factual claims before using them in POIs.
 
@@ -245,7 +264,7 @@ Do not use ceremonial openings.
 
 Do not add filler.
 
-Every factual statement must be supported by a real source. Do not output 'VERIFICATION REQUIRED' as a source. If a claim cannot be verified, mark it MANUAL VERIFICATION. Never fabricate citations. Never fabricate URLs. Never invent foreign-policy positions. Prefer official government, UN, treaty, IMF, World Bank and other primary sources. Use reputable external reporting where primary sources do not cover the issue.
+Every factual statement must be supported by a real source from the TRUSTED RETRIEVED SOURCE PACKET above. Do not output 'VERIFICATION REQUIRED' as a source. If a claim cannot be verified, mark it MANUAL VERIFICATION. Never fabricate citations. Never fabricate URLs. Never cite a URL that is absent from the trusted source packet. Never invent foreign-policy positions. Prefer official government, UN, treaty, IMF, World Bank and other primary sources. Use reputable external reporting where primary sources do not cover the issue.
 
 For every factual claim used in a POI, provide a real, traceable source. Use the strongest available source. Prefer primary sources: UN documents, official government documents, treaties, court judgments, IMF, World Bank, WTO, OECD, official statistics, and official reports. For controversies and events that primary sources do not adequately cover, use reputable journalism such as Reuters, AP, Financial Times, Bloomberg, BBC, etc. Never fabricate a source. Never fabricate a URL. Never fabricate a publication date. Do not use 'VERIFICATION REQUIRED' as a source. If you cannot establish a claim with a credible source, mark the claim as requiring manual verification instead of inventing evidence.
 
@@ -283,8 +302,8 @@ Required JSON shape:
 {"pois":[{"target":"","question":"","legalFoundation":"","evidence":[{"sourceName":"","organization":"","publicationDate":"","url":"","claimSupported":"","sourceType":"PRIMARY","confidence":0}],"documentedIssue":"","classification":"","classificationReason":"","tacticalImpact":"","followUp":null}]}`;
 }
 
-async function generateMissingPois({ form, sliders, selectedTargets, targetingMode, includeFollowUp, mission, missing, poiCount, poiTypes = ['AUTO'], researchNotes = {}, perCountryPoiCounts = null, chitsPerCountry = null, modelSelection }) {
-  const prompt = buildMissionPrompt({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount: missing, poiTypes, researchNotes, perCountryPoiCounts, chitsPerCountry, batchContext: `Additional batch requesting ${missing}; global cap remains ${poiCount}.` }) + `\n\nAlready generated POIs to avoid duplicating: ${JSON.stringify(mission.chits.map((chit) => chit.poi))}. Generate exactly ${missing} additional distinct replacement POI chits only.`;
+async function generateMissingPois({ form, sliders, selectedTargets, targetingMode, includeFollowUp, mission, missing, poiCount, poiTypes = ['AUTO'], researchNotes = {}, perCountryPoiCounts = null, modelSelection, research }) {
+  const prompt = buildMissionPrompt({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount: missing, poiTypes, researchNotes, perCountryPoiCounts, batchContext: `Additional batch requesting ${missing}; global cap remains ${poiCount}.`, research }) + `\n\nAlready generated POIs to avoid duplicating: ${JSON.stringify(mission.chits.map((chit) => chit.poi))}. Generate exactly ${missing} additional distinct replacement POI chits only.`;
   const response = await callGemini(form.apiKey, prompt, { ...modelSelection, schema: CHITFORGE_RESPONSE_SCHEMA });
   const text = response.text;
   const extra = await recoverMission({ apiKey: form.apiKey, text, ctx: { form, sliders, includeFollowUp, poiCount: missing, targetingMode, poiTypes, lengthInfo: lengthInfo(sliders.length) }, modelSelection, modelInfo: { primaryModel: response.model.displayName } });
