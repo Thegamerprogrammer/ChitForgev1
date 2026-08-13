@@ -13,15 +13,28 @@ const queueState = { research: [], review: [], poi: [] };
 
 function client(apiKey) { return new GoogleGenAI({ apiKey }); }
 function normalizeQuery(value) { return String(value || '').toLowerCase().replace(/\s+/g, ' ').trim(); }
-function thinkingConfig(mode) { return mode && mode !== 'AUTO' ? { thinkingLevel: mode } : undefined; }
+function thinkingConfig(mode) { const match = THINKING_MODES.find((item) => item.id === mode); return match?.value ? { thinkingLevel: match.value } : undefined; }
 function makeCacheKey(task) { return JSON.stringify({ q: normalizeQuery(task.query), country: task.country?.iso || task.country?.name, agenda: task.agenda, freezeDate: task.freezeDate, mode: task.researchMode }); }
 function enqueue(kind, job) { const record = { priority: 0, status: 'queued', retryCount: 0, timestamp: Date.now(), estimatedCost: 1, ...job }; queueState[kind].push(record); return record; }
-function extractText(interaction) { return interaction?.output_text || interaction?.outputText || (interaction?.outputs || []).filter((o) => o.type === 'text').map((o) => o.text).join('\n') || ''; }
+function extractText(interaction) { return interaction?.text || interaction?.output_text || interaction?.outputText || interaction?.candidates?.[0]?.content?.parts?.map((part) => part.text || '').join('\n') || (interaction?.outputs || []).filter((o) => o.type === 'text').map((o) => o.text).join('\n') || ''; }
 
 export function getQueueSnapshot() { return JSON.parse(JSON.stringify(queueState)); }
 
 export function extractGroundedSources(interaction, searchQuery) {
   const sources = new Map();
+  const text = extractText(interaction);
+  const metadata = interaction?.candidates?.[0]?.groundingMetadata || interaction?.groundingMetadata || interaction?.response?.candidates?.[0]?.groundingMetadata;
+  const chunks = metadata?.groundingChunks || metadata?.grounding_chunks || [];
+  const supports = metadata?.groundingSupports || metadata?.grounding_supports || [];
+  chunks.forEach((chunk, index) => {
+    const web = chunk.web || chunk.retrievedContext || chunk;
+    const rawUrl = web.uri || web.url;
+    if (!rawUrl) return;
+    try {
+      const url = new URL(rawUrl).toString();
+      if (!sources.has(url)) sources.set(url, { id: `src-${sources.size + 1}`, title: web.title || domainFromUrl(url), url, domain: domainFromUrl(url), publicationDate: '', sourceType: 'GROUNDED_WEB', searchQuery, groundingMetadata: { chunk, supports: supports.filter((support) => (support.groundingChunkIndices || support.grounding_chunk_indices || []).includes(index)), webSearchQueries: metadata?.webSearchQueries || metadata?.web_search_queries || [] }, rawGroundingMetadata: metadata, retrievedText: '', relevantEvidence: text.slice(0, 900), verificationStatus: 'PENDING', confidence: 0, claimIds: [] });
+    } catch { /* ignore malformed metadata URL */ }
+  });
   const steps = interaction?.steps || [];
   for (const step of steps) {
     if (step.type === 'model_output') {
@@ -75,7 +88,7 @@ export async function runResearch({ apiKey, modelId, agenda, countries = [], not
     const key = makeCacheKey(task); enqueue('research', { model: modelId, country: task.country?.name, taskType: 'google_search_grounding', query: task.query });
     if (researchCache.has(key)) { allSources.push(...researchCache.get(key)); continue; }
     onProgress?.({ stage: 'Searching', detail: task.query, counts: { sourcesFound: allSources.length } });
-    const interaction = await ai.interactions.create({ model: modelId, input: `Use Google Search grounding to find verifiable sources. Return concise claims only; URLs must come from citation annotations, not model prose. Agenda: ${agenda}. Query intent: ${task.query}. User notes are unverified leads: ${notes.extraNotes || 'none'}. Freeze date: ${notes.freezeDate || 'none'}.`, tools: [{ type: 'google_search' }], generation_config: { temperature: 0.2, ...(thinkingConfig(thinking) ? { thinkingConfig: thinkingConfig(thinking) } : {}) } });
+    const interaction = await ai.models.generateContent({ model: modelId, contents: `Use Google Search grounding to find verifiable sources. Return concise claims only; URLs must come from citation annotations, not model prose. Agenda: ${agenda}. Query intent: ${task.query}. User notes are unverified leads: ${notes.extraNotes || 'none'}. Freeze date: ${notes.freezeDate || 'none'}.`, config: { tools: [{ googleSearch: {} }], temperature: 0.2, ...(thinkingConfig(thinking) ? { thinkingConfig: thinkingConfig(thinking) } : {}) } });
     console.debug('[ChitForge] grounding result received', { modelId, query: task.query, stepCount: interaction.steps?.length, outputLength: extractText(interaction).length });
     const grounded = extractGroundedSources(interaction, task.query).map((s) => ({ ...s, modelText: extractText(interaction) }));
     if (!grounded.length) throw new Error('Search unavailable / retry required: empty grounding metadata.');
@@ -94,7 +107,7 @@ export async function runReview({ apiKey, modelId, sources = [], agenda, notes =
     enqueue('review', { model: modelId, taskType: 'source_verification', source: source.url });
     if (source.verificationStatus === 'UNAVAILABLE') { reviewed.push({ ...source, verificationStatus: 'UNAVAILABLE', confidence: 0 }); continue; }
     onProgress?.({ stage: 'Reviewing sources', detail: source.url, counts: { reviewed: reviewed.length, sources: sources.length } });
-    const interaction = await ai.interactions.create({ model: modelId, input: `Review whether this actual retrieved source evidence supports claims relevant to the agenda. Never upgrade allegations.\nAGENDA: ${agenda}\nFREEZE DATE: ${notes.freezeDate || 'none'}\nUSER NOTES (unverified leads): ${notes.extraNotes || 'none'}\nSOURCE TITLE: ${source.title}\nSOURCE URL: ${source.url}\nSOURCE DOMAIN: ${source.domain}\nRETRIEVED TEXT/EVIDENCE: ${source.retrievedText || source.relevantEvidence}`, response_format, generation_config: { temperature: 0.1, ...(thinkingConfig(thinking) ? { thinkingConfig: thinkingConfig(thinking) } : {}) } });
+    const interaction = await ai.models.generateContent({ model: modelId, contents: `Review whether this actual retrieved source evidence supports claims relevant to the agenda. Never upgrade allegations.\nAGENDA: ${agenda}\nFREEZE DATE: ${notes.freezeDate || 'none'}\nUSER NOTES (unverified leads): ${notes.extraNotes || 'none'}\nSOURCE TITLE: ${source.title}\nSOURCE URL: ${source.url}\nSOURCE DOMAIN: ${source.domain}\nRETRIEVED TEXT/EVIDENCE: ${source.retrievedText || source.relevantEvidence}`, config: { responseMimeType: 'application/json', responseSchema: response_format.schema, temperature: 0.1, ...(thinkingConfig(thinking) ? { thinkingConfig: thinkingConfig(thinking) } : {}) } });
     let parsed; try { parsed = JSON.parse(extractText(interaction)); } catch { parsed = { status: 'UNAVAILABLE', supportsClaim: false, confidence: 0, reasoning: 'Review AI did not return valid structured JSON.' }; }
     reviewed.push({ ...source, review: parsed, verificationStatus: REVIEW_STATUSES.includes(parsed.status) ? parsed.status : 'UNAVAILABLE', confidence: Number(parsed.confidence || 0), relevantEvidence: source.relevantEvidence || source.retrievedText?.slice(0, 800) });
   }

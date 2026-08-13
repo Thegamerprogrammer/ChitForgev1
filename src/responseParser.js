@@ -3,7 +3,7 @@ import { calculatePressureScore, classifyPressure, findDuplicatePoiIndexes, norm
 import { normalizeEvidenceSource } from './sourceValidation.js';
 
 const QUESTION_FIELDS = ['poi', 'question', 'questionText', 'poiQuestion', 'text', 'chit', 'content'];
-const TARGET_FIELDS = ['target', 'targetCountry', 'country', 'countryName', 'delegation'];
+const TARGET_FIELDS = ['target', 'country', 'countryName', 'delegation'];
 const LEGAL_FIELDS = ['legalFoundation', 'legalBasis', 'legal', 'legalFramework', 'legal_foundation'];
 const EVIDENCE_FIELDS = ['evidence', 'sources', 'citations', 'references', 'evidenceSources'];
 const ISSUE_FIELDS = ['documentedIssue', 'issue', 'contradiction', 'violation', 'problem', 'documented_contradiction'];

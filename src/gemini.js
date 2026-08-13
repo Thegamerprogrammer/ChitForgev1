@@ -16,6 +16,14 @@ const listEndpoint = () => `${BASE_URL}/${API_VERSION}/models`;
 const redact = (value) => value ? `${value.slice(0, 4)}…${value.slice(-4)}` : '';
 const cacheKey = (apiKey) => redact(apiKey);
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function retryDelay(attempt, res) {
+  const retryAfter = res?.headers?.get?.('Retry-After');
+  const parsed = Number(retryAfter);
+  if (Number.isFinite(parsed) && parsed > 0) return Math.min(parsed * 1000, 30000);
+  return Math.min(30000, 800 * (2 ** attempt)) + Math.round(Math.random() * 350);
+}
+
 function userMessageForStatus(status, reason) {
   if (status === 400 && /api[_ ]?key|key not valid|API_KEY_INVALID/i.test(reason || '')) return 'Your Gemini API key was rejected. Check the key and API access.';
   if (status === 401) return 'Invalid Gemini API key.';
@@ -55,7 +63,12 @@ function buildBody(prompt, schema, model, { nativeJson = true } = {}) {
 async function rawGenerate(apiKey, model, prompt, schema, { timeoutMs = 70000, nativeJson = true } = {}) {
   const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(endpoint(apiKey, model.id), { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, signal: controller.signal, body: JSON.stringify(buildBody(prompt, schema, model, { nativeJson })) });
+    let res;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      res = await fetch(endpoint(apiKey, model.id), { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, signal: controller.signal, body: JSON.stringify(buildBody(prompt, schema, model, { nativeJson })) });
+      if (res.ok || ![429, 500, 503].includes(res.status) || attempt === 3) break;
+      await sleep(retryDelay(attempt, res));
+    }
     if (!res.ok) { const reason = await parseErrorResponse(res); const category = (res.status === 401 || res.status === 403 || /api[_ ]?key|key not valid|API_KEY_INVALID/i.test(reason)) ? 'invalid-api-key' : res.status === 404 ? 'model-unavailable' : [429, 500, 503].includes(res.status) ? 'transient-model-failure' : `http-${res.status}`; throw new GeminiError(userMessageForStatus(res.status, reason), { category, status: res.status, reason, model: model.displayName }); }
     const data = await res.json();
     if (data.promptFeedback?.blockReason) throw new GeminiError(`Gemini blocked the request for safety reasons: ${data.promptFeedback.blockReason}.`, { category: 'safety-filter', reason: data.promptFeedback.blockReason, model: model.displayName });
