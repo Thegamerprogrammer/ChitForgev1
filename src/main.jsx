@@ -51,12 +51,12 @@ function App() {
   const [modelInfo, setModelInfo] = useState(null);
   const [modelLoading, setModelLoading] = useState(false);
   const [reviewModelId, setReviewModelId] = useState('');
-  const [poiThinking, setPoiThinking] = useState('AUTO');
+  const [poiThinking] = useState('AUTO');
   const [researchThinking, setResearchThinking] = useState('AUTO');
   const [reviewThinking, setReviewThinking] = useState('AUTO');
   const [researchMode, setResearchMode] = useState('STANDARD');
   const [extensiveLegalities, setExtensiveLegalities] = useState(false);
-  const [researchNotes, setResearchNotes] = useState({ extraNotes: '', links: '', freezeDate: '', guideName: '', guideText: '', targetCountries: '' });
+  const [researchNotes, setResearchNotes] = useState({ extraNotes: '', links: '', freezeDate: '', guideName: '', guideText: '' });
   const [researchStatus, setResearchStatus] = useState({ label: 'Waiting', counts: {} });
   const [reviewStatus, setReviewStatus] = useState({ label: 'Waiting', counts: {} });
   const [verifiedSources, setVerifiedSources] = useState([]);
@@ -79,18 +79,18 @@ function App() {
     const next = { ...form, [key]: value };
     setForm(next);
     if (key === 'apiKey' || key === 'rememberKey') saveApiKey(next.apiKey, next.rememberKey);
-    if (key === 'apiKey') { setModelCatalog(null); setManualModelId(''); setModelInfo(null); }
+    if (key === 'apiKey') { setModelCatalog(null); setManualModelId(''); setPoiGenerationModelId(''); setReviewModelId(''); setModelInfo(null); }
   };
 
   const showError = (err) => setError({ message: err.message || 'Generation failed. Please try again.', diagnostic: err.diagnostic, status: err.status, category: err.category });
   const pushProgress = (next) => { setStatus(next); if (['ANALYZING BACKGROUND GUIDE', 'PREPARING RESEARCH', 'SEARCHING SOURCES', 'FILTERING FREEZE DATE', 'BUILDING RESEARCH BRIEF'].includes(next.stage)) setResearchStatus({ label: next.stage, counts: next.counts || {} }); if (['REVIEWING POIs', 'VERIFYING CITATIONS', 'CHECKING VERBATIMS', 'FACT CHECK PASS 1', 'FACT CHECK PASS 2'].includes(next.stage)) setReviewStatus({ label: next.stage, counts: next.counts || {} }); setActivity((items) => [{ time: new Date().toLocaleTimeString(), stage: next.stage, detail: next.detail, done: next.done, total: next.total }, ...items].slice(0, 14)); };
 
   const researchModelSelection = { modelMode: manualModelId ? MODEL_SELECTION_MODES.MANUAL : MODEL_SELECTION_MODES.BEST, manualModelId };
-  const poiModelSelection = { modelMode: poiGenerationModelId ? MODEL_SELECTION_MODES.MANUAL : modelMode, manualModelId: poiGenerationModelId || manualModelId };
+  const poiModelSelection = { modelMode: poiGenerationModelId ? MODEL_SELECTION_MODES.MANUAL : MODEL_SELECTION_MODES.BEST, manualModelId: poiGenerationModelId };
   const reviewModelSelection = { modelMode: reviewModelId ? MODEL_SELECTION_MODES.MANUAL : MODEL_SELECTION_MODES.BEST, manualModelId: reviewModelId };
   const selectedPoiTypes = poiTypes.includes('Custom') && customPoiType.trim() ? [...poiTypes.filter((t) => t !== 'Custom'), `CUSTOM: ${customPoiType.trim()}`] : poiTypes;
-  const parsedPoisPerCountry = poisPerCountry.trim() ? Math.max(1, Math.min(250, Number(poisPerCountry) || 1)) : null;
-  const perCountryTotal = parsedPoisPerCountry ? oppositionCountries.length * parsedPoisPerCountry : 0;
+  const parsedPoisPerCountry = poisPerCountry.trim() ? Math.max(1, Math.min(250, Number.parseInt(poisPerCountry, 10) || 1)) : null;
+  const perCountryTotal = parsedPoisPerCountry ? oppositionCountries.length * parsedPoisPerCountry : null;
   const totalPoiCount = poiCount;
   const setTargetsFromText = (value) => { setCountryInput(value); const parsed = parseCountryList(value); setCountryError(parsed.errors.length ? `Country not recognized: ${parsed.errors.join(', ')}` : ''); if (!parsed.errors.length) setOppositionCountries(parsed.countries.map((c) => ({ name: c.name, iso: c.iso3, iso2: c.iso2, iso3: c.iso3 }))); };
   const recordSelectionAction = (action) => setSelectionHistory((items) => [...items, action].slice(-50));
@@ -102,9 +102,6 @@ function App() {
     try {
       const catalog = verify ? await refreshModelCapabilities(form.apiKey, { force: true }) : await discoverGeminiModels(form.apiKey, { force: true });
       setModelCatalog(catalog);
-      if (!manualModelId && catalog.compatible[0]) setManualModelId(catalog.compatible[0].id);
-      if (!poiGenerationModelId && catalog.compatible[0]) setPoiGenerationModelId(catalog.compatible[0].id);
-      if (!reviewModelId && catalog.compatible[1]) setReviewModelId(catalog.compatible[1].id);
       if (manualModelId && !catalog.compatible.some((m) => m.id === manualModelId)) setError({ message: 'Selected research model is unavailable. Choose another model.' });
       if (poiGenerationModelId && !catalog.compatible.some((m) => m.id === poiGenerationModelId)) setError({ message: 'Selected POI generation model is unavailable. Choose another model.' });
       if (reviewModelId && !catalog.compatible.some((m) => m.id === reviewModelId)) setError({ message: 'Selected review model is unavailable. Choose another model.' });
@@ -187,11 +184,11 @@ function App() {
         <h2>POI Generation Model</h2>
         <div className="modelBox" onFocus={() => !modelCatalog && form.apiKey.trim() && refreshModels(false)}>
           <select value={modelMode} onChange={(e) => setModelMode(e.target.value)}>
-            <option value={MODEL_SELECTION_MODES.BEST}>Best Available</option>
-            <option value={MODEL_SELECTION_MODES.ROTATION}>Smart Rotation</option>
+            <option value={MODEL_SELECTION_MODES.BEST}>Automatic / Best Available</option>
             <option value={MODEL_SELECTION_MODES.MANUAL}>Manual</option>
           </select>
           {modelMode === MODEL_SELECTION_MODES.MANUAL && <select value={poiGenerationModelId} onChange={(e) => setPoiGenerationModelId(e.target.value)} onFocus={() => !modelCatalog && refreshModels(false)}>
+            <option value="">Automatic / Best Available</option>
             {(modelCatalog?.compatible || []).map((m) => <option key={m.id} value={m.id}>{m.displayName} — ✓ Text generation · JSON recovery</option>)}
           </select>}
           <div className="row"><button className="modelRefreshButton" type="button" onClick={() => refreshModels(false)} disabled={modelLoading}>{modelLoading ? 'Refreshing…' : 'Refresh Model'}</button><button className="modelRefreshButton" type="button" onClick={() => refreshModels(true)} disabled={modelLoading}>Refresh Model Availability</button></div>
@@ -199,7 +196,7 @@ function App() {
         </div>
         <h2>Targeting Mode</h2>
         <div className="modes">{modes.map(([id, label, help]) => <label key={id} className="mode"><input type="radio" checked={mode === id} onChange={() => setMode(id)} /> <b>{label}</b><small>{help}</small></label>)}</div>
-        <label>Total POIs<input type="number" min="1" max="250" value={poiCount} onChange={(e) => setPoiCount(Math.max(1, Math.min(250, Number(e.target.value) || 1)))} /></label><label>POIs Per Country (Optional)<input type="number" min="1" max="250" value={poisPerCountry} placeholder="No per-country quota" onChange={(e) => setPoisPerCountry(e.target.value)} /></label>{parsedPoisPerCountry && <p className="muted">Per-country POI target: {perCountryTotal}, capped by Total POIs: {totalPoiCount}</p>}
+        <label>Total POIs<input type="number" min="1" max="250" value={poiCount} onChange={(e) => setPoiCount(Math.max(1, Math.min(250, Number(e.target.value) || 1)))} /></label><label>POIs Per Country (Optional)<input type="number" min="1" max="250" value={poisPerCountry} placeholder="No per-country quota" onChange={(e) => setPoisPerCountry(e.target.value)} /></label><p className="muted">Per-country POI target: {parsedPoisPerCountry ? `${parsedPoisPerCountry} POIs per opposition country (${perCountryTotal} country-specific POIs with current selections)` : 'Disabled'}</p>
         <label className="check switchField"><input type="checkbox" checked={includeFollowUp} onChange={(e) => setIncludeFollowUp(e.target.checked)} /><span className="glassSwitch" aria-hidden="true"><i /></span><span>Generate Follow-Up</span></label>
         <h2>POI Type</h2>
         <div className="typeGrid" role="group" aria-label="POI type selection">{POI_TYPES.map((type) => <label key={type} className={`typeChip ${poiTypes.includes(type) ? 'active' : ''}`}>
@@ -212,7 +209,7 @@ function App() {
         </label>)}</div>{poiTypes.includes('Custom') && <label>Custom POI Type<input value={customPoiType} onChange={(e) => setCustomPoiType(e.target.value)} placeholder="Treaty compliance" /></label>}
 
         <ResearchNotesWidget notes={researchNotes} setNotes={setResearchNotes} onGuideFile={handleGuideFile} />
-        <AIWidgets modelCatalog={modelCatalog} researchModelId={manualModelId} setResearchModelId={setManualModelId} poiGenerationModelId={poiGenerationModelId} setPoiGenerationModelId={setPoiGenerationModelId} reviewModelId={reviewModelId} setReviewModelId={setReviewModelId} researchThinking={researchThinking} setResearchThinking={setResearchThinking} poiThinking={poiThinking} setPoiThinking={setPoiThinking} reviewThinking={reviewThinking} setReviewThinking={setReviewThinking} researchMode={researchMode} setResearchMode={setResearchMode} extensiveLegalities={extensiveLegalities} setExtensiveLegalities={setExtensiveLegalities} researchStatus={researchStatus} reviewStatus={reviewStatus} />
+        <AIWidgets modelCatalog={modelCatalog} researchModelId={manualModelId} setResearchModelId={setManualModelId} reviewModelId={reviewModelId} setReviewModelId={setReviewModelId} researchThinking={researchThinking} setResearchThinking={setResearchThinking} reviewThinking={reviewThinking} setReviewThinking={setReviewThinking} researchMode={researchMode} setResearchMode={setResearchMode} extensiveLegalities={extensiveLegalities} setExtensiveLegalities={setExtensiveLegalities} researchStatus={researchStatus} reviewStatus={reviewStatus} />
 
         <div className="notice"><b>TARGETS: OPTIONAL</b><br />{oppositionCountries.length ? `${oppositionCountries.length} opposition target(s) selected.` : 'GLOBAL RESEARCH ENABLED unless Selected Targets Only is used.'}</div>
         {Object.keys(sliders).map((key) => <GlassRange key={key} name={key} value={sliders[key]} info={key === 'length' ? lengthInfo(sliders.length) : null} onCommit={commitSlider} />)}
@@ -311,17 +308,19 @@ const GlassRange = React.memo(function GlassRange({ name, value, info, onCommit 
 
 function ResearchNotesWidget({ notes, setNotes, onGuideFile }) {
   const update = (key, value) => setNotes({ ...notes, [key]: value });
-  return <div className="modelBox" onFocus={() => {}}><h2>Research Notes</h2><label>Extra Notes<textarea value={notes.extraNotes} onChange={(e) => update('extraNotes', e.target.value)} placeholder="Investigate treaty compliance, voting records, incidents, controversies..." /></label><label>Target Countries (Text Only)<input value={notes.targetCountries || ''} onChange={(e) => update('targetCountries', e.target.value)} placeholder="Optional: entities/countries to investigate, separate from map opposition" /></label><label>Research Links<textarea value={notes.links} onChange={(e) => update('links', e.target.value)} placeholder="https://..." /></label><label className="backgroundPicker researchGuidePicker">Attach Background Guide<input type="file" accept=".txt,.pdf,.docx,text/plain,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" onChange={(e) => onGuideFile(e.target.files?.[0])} /></label>{notes.guideName && <small>Attached as unverified user context: {notes.guideName}</small>}<label>Freeze Date<input type="date" value={notes.freezeDate} onChange={(e) => update('freezeDate', e.target.value)} /></label><p className="muted">Notes and guide claims are research leads only; they must be independently grounded and reviewed.</p></div>;
+  return <div className="modelBox" onFocus={() => {}}><h2>Research Notes</h2><label>Extra Notes<textarea value={notes.extraNotes} onChange={(e) => update('extraNotes', e.target.value)} placeholder="Investigate treaty compliance, voting records, incidents, controversies..." /></label><label>Research Links<textarea value={notes.links} onChange={(e) => update('links', e.target.value)} placeholder="https://..." /></label><label className="backgroundPicker researchGuidePicker">Attach Background Guide<input type="file" accept=".txt,.pdf,.docx,text/plain,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" onChange={(e) => onGuideFile(e.target.files?.[0])} /></label>{notes.guideName && <small>Attached as unverified user context: {notes.guideName}</small>}<label>Freeze Date<input type="date" value={notes.freezeDate} onChange={(e) => update('freezeDate', e.target.value)} /></label><p className="muted">Notes and guide claims are research leads only; they must be independently grounded and reviewed.</p></div>;
 }
 
-function AIWidgets({ modelCatalog, researchModelId, setResearchModelId, poiGenerationModelId, setPoiGenerationModelId, reviewModelId, setReviewModelId, researchThinking, setResearchThinking, poiThinking, setPoiThinking, reviewThinking, setReviewThinking, researchMode, setResearchMode, extensiveLegalities, setExtensiveLegalities, researchStatus, reviewStatus }) {
+function AIWidgets({ modelCatalog, researchModelId, setResearchModelId, reviewModelId, setReviewModelId, researchThinking, setResearchThinking, reviewThinking, setReviewThinking, researchMode, setResearchMode, extensiveLegalities, setExtensiveLegalities, researchStatus, reviewStatus }) {
   const models = modelCatalog?.compatible || [];
-  return <><div className="modelBox" onFocus={() => {}}><h2>Research AI</h2><label>Research AI Model<select value={researchModelId} onChange={(e) => setResearchModelId(e.target.value)}>{models.map((m) => <option key={m.id} value={m.id}>{m.displayName}</option>)}</select></label><label>Research Depth<select value={researchMode} onChange={(e) => setResearchMode(e.target.value)}><option>STANDARD</option><option>DEEP</option><option>EXTENSIVE</option></select></label><label>Extended Thinking<select value={researchThinking} onChange={(e) => setResearchThinking(e.target.value)}>{THINKING_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}</select></label><label className="check switchField"><input type="checkbox" checked={extensiveLegalities} onChange={(e) => setExtensiveLegalities(e.target.checked)} /><span className="glassSwitch" aria-hidden="true"><i /></span><span>Extensive Legalities</span></label><StatusCounts status={researchStatus} /></div><div className="modelBox" onFocus={() => {}}><h2>POI Generation AI</h2><label>POI Generation Model<select value={poiGenerationModelId} onChange={(e) => setPoiGenerationModelId(e.target.value)}>{models.map((m) => <option key={m.id} value={m.id}>{m.displayName}</option>)}</select></label><label>Extended Thinking<select value={poiThinking} onChange={(e) => setPoiThinking(e.target.value)}>{THINKING_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}</select></label><small className="muted">Runs after research brief creation inside Generate POIs.</small></div><div className="modelBox" onFocus={() => {}}><h2>Review AI</h2><label>Review AI Model<select value={reviewModelId} onChange={(e) => setReviewModelId(e.target.value)}>{models.map((m) => <option key={m.id} value={m.id}>{m.displayName}</option>)}</select></label><label>Extended Thinking<select value={reviewThinking} onChange={(e) => setReviewThinking(e.target.value)}>{THINKING_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}</select></label><small className="muted">Automatically verifies generated POIs, citations, dates, and verbatims.</small><StatusCounts status={reviewStatus} /></div></>;
+  const options = [<option key="automatic" value="">Automatic / Best Available</option>, ...models.map((m) => <option key={m.id} value={m.id}>{m.displayName}</option>)];
+  return <><div className="modelBox" onFocus={() => {}}><h2>Research AI</h2><label>Research AI Model<select value={researchModelId} onChange={(e) => setResearchModelId(e.target.value)}>{options}</select></label><label>Research Depth<select value={researchMode} onChange={(e) => setResearchMode(e.target.value)}><option>STANDARD</option><option>DEEP</option><option>EXTENSIVE</option></select></label><label>Extended Thinking<select value={researchThinking} onChange={(e) => setResearchThinking(e.target.value)}>{THINKING_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}</select></label><label className="check switchField"><input type="checkbox" checked={extensiveLegalities} onChange={(e) => setExtensiveLegalities(e.target.checked)} /><span className="glassSwitch" aria-hidden="true"><i /></span><span>Extensive Legalities</span></label><StatusCounts status={researchStatus} /></div><div className="modelBox" onFocus={() => {}}><h2>Review AI</h2><label>Review AI Model<select value={reviewModelId} onChange={(e) => setReviewModelId(e.target.value)}>{options}</select></label><label>Extended Thinking<select value={reviewThinking} onChange={(e) => setReviewThinking(e.target.value)}>{THINKING_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}</select></label><small className="muted">Automatically verifies generated POIs, citations, dates, and verbatims.</small><StatusCounts status={reviewStatus} /></div></>;
 }
+
 
 function StatusCounts({ status }) {
-  const c = status?.counts || {};
-  return <div className="modelStatus"><b>Status: {status?.label || 'Waiting'}</b>{Object.entries(c).map(([k, v]) => <small key={k}>{k}: {v}</small>)}</div>;
+  const counts = status?.counts || {};
+  return <p className="muted">{status?.label || 'Waiting'}{Object.keys(counts).length ? ` · ${Object.entries(counts).map(([key, value]) => `${key}: ${value}`).join(' · ')}` : ''}</p>;
 }
 
 function ModelStatus({ modelInfo, modelCatalog, modelMode }) {
@@ -398,10 +397,7 @@ function LiquidGlassFilters() {
   return <svg className="liquidFilterSvg" width="0" height="0" aria-hidden="true" focusable="false" colorInterpolationFilters="sRGB">
     <defs>{filters.map(([id, map]) => <filter key={id} id={id} x="-20%" y="-20%" width="140%" height="140%" filterUnits="objectBoundingBox" primitiveUnits="userSpaceOnUse">
       <feImage href={map.displacementHref} x="0" y="0" width={map.width} height={map.height} preserveAspectRatio="none" result="displacement_map" />
-      <feDisplacementMap in="SourceGraphic" in2="displacement_map" scale={map.scale} xChannelSelector="R" yChannelSelector="G" result="refracted" />
-      <feImage href={map.specularHref} x="0" y="0" width={map.width} height={map.height} preserveAspectRatio="none" result="specular_map" />
-      <feGaussianBlur in="specular_map" stdDeviation={map.blurLevel} result="specular_soft" />
-      <feBlend in="refracted" in2="specular_soft" mode="screen" />
+      <feDisplacementMap in="SourceGraphic" in2="displacement_map" scale={map.scale} xChannelSelector="R" yChannelSelector="G" />
     </filter>)}</defs>
   </svg>;
 }

@@ -4,11 +4,18 @@ export const MODEL_SELECTION_MODES = {
   MANUAL: 'manual',
 };
 
+export const MODEL_STAGES = {
+  RESEARCH: 'research',
+  GENERATION: 'generation',
+  REVIEW: 'review',
+};
+
 export const PREFERRED_MODELS = [];
 
 
 const PREFERENCE_BY_ID = new Map(PREFERRED_MODELS.map((item) => [item.id, item]));
 const INCOMPATIBLE_NAME = /(embedding|embed|imagen|image|vision|tts|audio|aqa|live|veo|chirp|preview-image)/i;
+const HISTORICAL_MODEL_HINT = /(gemini-(?:3\.6|2\.5).*(?:flash|flash-lite|pro))/i;
 const DEPRECATED = /(deprecated|retired|shutdown|legacy)/i;
 
 export const CHITFORGE_RESPONSE_SCHEMA = {
@@ -60,7 +67,8 @@ export const FACT_CHECK_RESPONSE_SCHEMA = {
 export function modelId(model) { return (model.name || model.id || '').replace(/^models\//, ''); }
 export function displayModelName(model) { return model.displayName || model.display_name || modelId(model).replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()); }
 
-function hasGenerateContent(model) { return (model.supportedGenerationMethods || model.supported_generation_methods || []).includes('generateContent'); }
+function generationMethods(model) { return model.supportedGenerationMethods || model.supported_generation_methods || []; }
+function hasGenerateContent(model) { return generationMethods(model).includes('generateContent'); }
 function inferPriority(id, model) {
   const preferred = PREFERENCE_BY_ID.get(id);
   if (preferred) return preferred;
@@ -82,8 +90,11 @@ export function classifyDiscoveredModel(model, verification) {
   const inputLimit = model.inputTokenLimit || model.input_token_limit || 0;
   const outputLimit = model.outputTokenLimit || model.output_token_limit || 0;
   const structuredJson = textGeneration;
+  const supportsThinking = /thinking|pro|flash/i.test(`${id} ${model.description || ''}`);
+  const supportsSearchGrounding = textGeneration && !/lite/i.test(id);
+  const historicalSupport = HISTORICAL_MODEL_HINT.test(id) || HISTORICAL_MODEL_HINT.test(model.displayName || '');
   const status = !textGeneration ? 'INCOMPATIBLE' : 'TEXT GENERATION — JSON RECOVERY ENABLED';
-  return { ...model, id, displayName: displayModelName(model), textGeneration, structuredJson, verified: !!verification?.verified, compatibilityStatus: status, priority: pref.priority + (inputLimit >= 100000 ? 4 : 0) + (outputLimit >= 8192 ? 2 : 0), tier: pref.tier, reason: pref.reason, inputTokenLimit: inputLimit, outputTokenLimit: outputLimit };
+  return { ...model, id, displayName: displayModelName(model), generationMethods: generationMethods(model), textGeneration, structuredJson, supportsThinking, supportsSearchGrounding, historicalSupport, accessibility: verification?.accessibility || 'discovered', verified: !!verification?.verified, compatibilityStatus: status, priority: pref.priority + (inputLimit >= 100000 ? 4 : 0) + (outputLimit >= 8192 ? 2 : 0), tier: pref.tier, reason: historicalSupport ? `${pref.reason}; historical ChitForge-compatible ID if currently exposed` : pref.reason, inputTokenLimit: inputLimit, outputTokenLimit: outputLimit };
 }
 
 export function rankModels(models) { return [...models].sort((a, b) => b.priority - a.priority || a.displayName.localeCompare(b.displayName)); }
@@ -99,4 +110,43 @@ export function selectSmartRotation(models) {
   const weights = [40, 30, 20, 8, 2]; let r = Math.random() * pool.reduce((s, _, i) => s + weights[i], 0);
   for (let i = 0; i < pool.length; i += 1) { r -= weights[i]; if (r <= 0) return pool[i]; }
   return pool[0];
+}
+
+
+const STAGE_REQUIREMENTS = {
+  [MODEL_STAGES.RESEARCH]: { structuredJson: true, search: true, longContext: 32000, reasoningWeight: 10 },
+  [MODEL_STAGES.GENERATION]: { structuredJson: true, search: false, longContext: 24000, reasoningWeight: 12 },
+  [MODEL_STAGES.REVIEW]: { structuredJson: true, search: false, longContext: 16000, reasoningWeight: 9 },
+};
+
+function stageScore(model, stage = MODEL_STAGES.GENERATION) {
+  const req = STAGE_REQUIREMENTS[stage] || STAGE_REQUIREMENTS[MODEL_STAGES.GENERATION];
+  if (!model?.textGeneration) return -Infinity;
+  if (req.structuredJson && !model.structuredJson) return -Infinity;
+  if (req.search && !model.supportsSearchGrounding) return -Infinity;
+  let score = model.priority || 0;
+  if ((model.inputTokenLimit || 0) >= req.longContext) score += 8;
+  if (model.supportsThinking) score += req.reasoningWeight;
+  if (/pro/i.test(model.id)) score += stage === MODEL_STAGES.GENERATION ? 6 : 3;
+  if (/flash/i.test(model.id)) score += stage === MODEL_STAGES.RESEARCH ? 5 : 2;
+  if (/lite/i.test(model.id)) score -= 8;
+  if (/preview|experimental|exp/i.test(model.id)) score -= 4;
+  if (model.accessibility === 'failed-quota' || model.accessibility === 'failed-unavailable' || model.accessibility === 'failed-invalid') return -Infinity;
+  return score;
+}
+
+export function rankModelsForStage(models, stage = MODEL_STAGES.GENERATION) {
+  return [...compatibleModels(models)].filter((model) => stageScore(model, stage) > -Infinity).sort((a, b) => stageScore(b, stage) - stageScore(a, stage) || b.priority - a.priority || a.displayName.localeCompare(b.displayName));
+}
+
+export function resolveBestModel({ stage = MODEL_STAGES.GENERATION, availableModels = [], modelMode = MODEL_SELECTION_MODES.BEST, manualModelId, avoidModelIds = [] } = {}) {
+  const avoid = new Set(avoidModelIds);
+  const ranked = rankModelsForStage(availableModels, stage).filter((m) => !avoid.has(m.id));
+  if (modelMode === MODEL_SELECTION_MODES.MANUAL && manualModelId) return ranked.find((m) => m.id === manualModelId) || null;
+  if (modelMode === MODEL_SELECTION_MODES.ROTATION) return selectSmartRotation(ranked.filter((m) => stageScore(m, stage) > -Infinity));
+  return ranked[0] || null;
+}
+
+export function isRecoverableModelAccessError(error) {
+  return ['model-unavailable', 'model-quota-exhausted', 'invalid-model', 'transient-model-failure', 'timeout', 'network'].includes(error?.category);
 }
