@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { buildPoiResearchIntelligence, buildQueryPlan } from './researchPipeline.js';
+import { buildPoiResearchIntelligence, buildQueryPlan, analyzeBackgroundGuide, runReview } from './researchPipeline.js';
 
 const generationSource = readFileSync(new URL('./generation.js', import.meta.url), 'utf8');
 const mainSource = readFileSync(new URL('./main.jsx', import.meta.url), 'utf8');
@@ -32,4 +32,11 @@ assert.ok(deep.some((task) => /controversy|accountability|contradiction/i.test(t
 assert.ok(deep.length >= shallow.length, 'deeper POI needs do not reduce research coverage');
 assert.equal(/tools:\s*\[\{ googleSearch/.test(generationSource), false, 'POI generation/review source file does not independently configure Google Search');
 assert.match(generationSource, /perCountryPoiCounts/, 'per-country POI counts remain independent inputs');
+const localGuide = await analyzeBackgroundGuide({ notes: { guideText: 'Treaty debt voting implementation failure' } });
+assert.equal(localGuide.keyIssues.length > 0, true, 'background guide can be handled locally without Gemini');
+let geminiCalled = false;
+globalThis.fetch = async () => { geminiCalled = true; throw new Error('unexpected network'); };
+const localReview = await runReview({ modelId: 'gemini-test', sources: [{ url: 'https://example.test/source', title: 'Source', domain: 'example.test', verificationStatus: 'RETRIEVED', retrievedText: 'evidence text' }], pois: [{ target: 'France', poi: 'Question?' }], agenda: 'Debt' });
+assert.equal(localReview.sources[0].verificationStatus, 'VERIFIED', 'source review can reuse existing evidence locally');
+assert.equal(geminiCalled, false, 'optional source-review Gemini pass is disabled by default');
 console.log('mission orchestration tests passed');
