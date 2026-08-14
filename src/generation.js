@@ -14,7 +14,9 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
   const reviewModel = pickModel(discovered.compatible, reviewModelSelection?.modelMode, reviewModelSelection?.manualModelId, MODEL_STAGES.REVIEW);
   if (!researchModel) throw new GeminiError(`Selected Research AI model ${researchModelSelection?.manualModelId || 'automatic'} is not compatible or currently usable.`, { category: 'model-unavailable' });
   if (!reviewModel) throw new GeminiError(`Selected Review AI model ${reviewModelSelection?.manualModelId || 'automatic'} is not compatible or currently usable.`, { category: 'model-unavailable' });
+  onProgress?.({ stage: 'PHASE 1 — RESEARCH', detail: 'Research phase started. Generation and review are waiting.', done: 0, total: 1 });
   const research = await runResearch({ apiKey: form.apiKey, modelId: researchModel?.id, agenda: form.agenda, portfolioCountry: form.portfolio, countries: selectedTargets, notes: researchNotes, researchMode, thinking: researchThinking, extensiveLegalities, sliders, poiTypes, onProgress });
+  onProgress?.({ stage: 'PHASE 1 — RESEARCH COMPLETE', detail: 'Research packet and evidence lock complete. Starting POI generation.', done: 1, total: 1 });
   const batchSize = Math.min(25, poiCount);
   const prompt = buildMissionPrompt({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount: batchSize, poiTypes, researchNotes, perCountryPoiCounts, batchContext: poiCount > batchSize ? `Batch 1 requesting ${batchSize} of global cap ${poiCount}.` : '', research });
   onProgress?.({ stage: 'ANALYZING PORTFOLIO', detail: 'Analyzing portfolio foreign-policy interests.', done: 0, total: poiCount });
@@ -22,6 +24,7 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
   onProgress?.({ stage: 'MAPPING TARGETS', detail: 'Mapping selected and global target opportunities.', done: 0, total: poiCount });
   onProgress?.({ stage: 'RESEARCHING EVIDENCE', detail: 'Requesting traceable source-backed evidence.', done: 0, total: poiCount });
   onProgress?.({ stage: 'ANALYZING LEGAL FRAMEWORKS', detail: 'Separating legal obligations from political commitments.', done: 0, total: poiCount });
+  onProgress?.({ stage: 'PHASE 2 — POI GENERATION', detail: 'Generating POIs from completed research packet.', done: 0, total: poiCount });
   let response = await callGemini(form.apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA, thinking: thinkingConfig(poiThinking), maxOutputTokens: estimatePoiOutputTokens(batchSize, sliders.length), requestedModelId: modelSelection?.manualModelId, onModelStatus: (status) => onProgress?.({ stage: 'GENERATING POIs', detail: `Using ${status.model.displayName} for ${status.mode}.`, done: 0, total: poiCount }) });
   let text = response.text;
   let mission = await recoverMission({ apiKey: form.apiKey, text, ctx: { form, sliders, includeFollowUp, poiCount, targetingMode, poiTypes, lengthInfo: lengthInfo(sliders.length) }, modelSelection, modelInfo: { primaryModel: response.model.displayName } });
@@ -40,12 +43,13 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
     if (dupes.length) mission.chits = mission.chits.filter((_, index) => !dupes.includes(index));
     if (mission.chits.length <= before) break;
   }
+  onProgress?.({ stage: 'PHASE 2 — POI GENERATION COMPLETE', detail: 'All POI generation batches finished. Starting review.', done: mission.chits.length, total: poiCount });
   onProgress?.({ stage: 'VALIDATING STRUCTURE', detail: `${mission.chits.length}/${poiCount} usable POIs normalized. Validating source structures...`, done: mission.chits.length, total: poiCount });
   mission.chits = await Promise.all(mission.chits.map(async (poi) => ({ ...poi, evidence: await validateSources(poi.evidence || []), evidenceLock: evidenceLockSupportsPoi(poi, research.evidenceLock) })));
   mission.chits = mission.chits.filter((poi) => poi.evidenceLock.supported);
   onProgress?.({ stage: 'CALCULATING PRESSURE', detail: 'Calculating local pressure, word count, line and speaking-time metrics.', done: mission.chits.length, total: poiCount });
   onProgress?.({ stage: 'REVIEWING POIs', detail: 'Review AI is verifying generated POIs against retrieved sources.', done: 0, total: mission.chits.length });
-  const sourceReview = await runReview({ apiKey: form.apiKey, modelId: reviewModel?.id, sources: research.sources, agenda: form.agenda, notes: researchNotes, thinking: reviewThinking, onProgress });
+  const sourceReview = await runReview({ apiKey: form.apiKey, modelId: reviewModel?.id, sources: research.sources, pois: mission.chits, agenda: form.agenda, notes: researchNotes, research, thinking: reviewThinking, onProgress });
   mission = await runFactChecks({ mission, form, apiKey: form.apiKey, primaryModel: response.model, modelSelection: reviewModelSelection || modelSelection, onProgress, research });
   mission.chits = mission.chits.filter((poi) => poi.factCheck?.status !== 'FAILED').slice(0, poiCount);
   mission.research = { ...research, sources: sourceReview.sources };

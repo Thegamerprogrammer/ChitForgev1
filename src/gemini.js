@@ -1,6 +1,6 @@
 import { extractGeminiText } from './responseParser.js';
 import { createRequestRecord, finishRequestRecord, requestSizeOf, classifyGeminiError, isModelQuarantined, getGeminiMissionTrace } from './geminiTrace.js';
-import { CHITFORGE_RESPONSE_SCHEMA, FOLLOW_UP_RESPONSE_SCHEMA, FACT_CHECK_RESPONSE_SCHEMA, classifyDiscoveredModel, compatibleModels, rankModels, selectBest, selectFactCheckModel, MODEL_SELECTION_MODES, MODEL_STAGES, resolveBestModel, rankModelsForStage, isRecoverableModelAccessError } from './modelSelection.js';
+import { CHITFORGE_RESPONSE_SCHEMA, FOLLOW_UP_RESPONSE_SCHEMA, FACT_CHECK_RESPONSE_SCHEMA, classifyDiscoveredModel, compatibleModels, rankModels, selectBest, MODEL_SELECTION_MODES, MODEL_STAGES, resolveBestModel, resolveModelPool, isRecoverableModelAccessError } from './modelSelection.js';
 
 const API_VERSION = 'v1beta';
 const BASE_URL = 'https://generativelanguage.googleapis.com';
@@ -98,7 +98,9 @@ export function pickModel(models, modelMode, manualModelId, stage = MODEL_STAGES
 
 export async function callGemini(apiKey, prompt, { modelMode = MODEL_SELECTION_MODES.BEST, manualModelId, stage = MODEL_STAGES.GENERATION, schema = CHITFORGE_RESPONSE_SCHEMA, timeoutMs = 70000, thinking, onModelStatus, requestedModelId = manualModelId, maxOutputTokens } = {}) {
   const discovered = await discoverGeminiModels(apiKey);
-  const ranked = rankModelsForStage(discovered.compatible, stage).filter((m) => modelMode === MODEL_SELECTION_MODES.MANUAL || !isModelQuarantined(m.id));
+  const avoidModelIds = modelMode === MODEL_SELECTION_MODES.MANUAL ? [] : discovered.compatible.filter((m) => isModelQuarantined(m.id)).map((m) => m.id);
+  const pool = resolveModelPool({ stage, availableModels: discovered.compatible, avoidModelIds });
+  const ranked = modelMode === MODEL_SELECTION_MODES.MANUAL ? pool.candidates : pool.candidates.filter((m) => !isModelQuarantined(m.id));
   if (!ranked.length) throw new GeminiError('No Gemini text-generation models were returned for this API key. Refresh models or check Gemini API access.', { category: 'no-generation-models' });
   const selected = pickModel(ranked, modelMode, manualModelId, stage);
   if (!selected) throw new GeminiError(modelMode === MODEL_SELECTION_MODES.MANUAL ? `Selected Gemini model ${manualModelId} is not compatible with ${stage} or is not currently discovered for this API key.` : 'No compatible Gemini model is currently usable for this stage.', { category: 'model-unavailable', diagnostic: debugDiagnostic({ category: 'model-unavailable', model: manualModelId, trace: getGeminiMissionTrace() }) });
@@ -126,11 +128,9 @@ export async function repairJsonWithGemini(apiKey, rawText, { modelSelection, sc
   return callGemini(apiKey, prompt, { ...(modelSelection || {}), schema, timeoutMs: 35000 });
 }
 
-export async function callFactCheck(apiKey, prompt, { primaryModelId, modelSelection } = {}) {
-  const discovered = await discoverGeminiModels(apiKey);
+export async function callFactCheck(apiKey, prompt, { modelSelection } = {}) {
   const manual = modelSelection?.modelMode === MODEL_SELECTION_MODES.MANUAL && modelSelection?.manualModelId;
-  const model = manual ? pickModel(discovered.compatible, MODEL_SELECTION_MODES.MANUAL, modelSelection.manualModelId, MODEL_STAGES.REVIEW) : (selectFactCheckModel(discovered.compatible, primaryModelId) || pickModel(discovered.compatible, modelSelection?.modelMode, modelSelection?.manualModelId, MODEL_STAGES.REVIEW));
-  const response = await callGemini(apiKey, prompt, { modelMode: MODEL_SELECTION_MODES.MANUAL, manualModelId: model?.id, requestedModelId: manual ? modelSelection.manualModelId : model?.id, stage: MODEL_STAGES.REVIEW, schema: FACT_CHECK_RESPONSE_SCHEMA, timeoutMs: 45000, maxOutputTokens: 1536 });
+  const response = await callGemini(apiKey, prompt, { modelMode: modelSelection?.modelMode || MODEL_SELECTION_MODES.BEST, manualModelId: modelSelection?.manualModelId, requestedModelId: manual ? modelSelection.manualModelId : undefined, stage: MODEL_STAGES.REVIEW, schema: FACT_CHECK_RESPONSE_SCHEMA, timeoutMs: 45000, maxOutputTokens: 1536 });
   return response;
 }
 
