@@ -3,13 +3,17 @@ import { runResearch, runReview, thinkingConfig } from './researchPipeline.js';
 import { findDuplicatePoiIndexes } from './validation.js';
 import { toInternalMission, validateInternalMission, extractJson } from './responseParser.js';
 import { CLAIM_STATUSES, applyFactCheckToSources, evidenceLockSupportsPoi, validateSources } from './sourceValidation.js';
+import { startGeminiMissionTrace, getGeminiMissionTrace, dedupeInFlight } from './geminiTrace.js';
 
 export async function generateMission({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount, poiTypes = ['AUTO'], researchNotes = {}, perCountryPoiCounts = null, onProgress, modelSelection, researchModelSelection, reviewModelSelection, researchMode = 'STANDARD', researchThinking = 'AUTO', poiThinking = 'AUTO', reviewThinking = 'AUTO', extensiveLegalities = false }) {
+  startGeminiMissionTrace('mission');
   onProgress?.({ stage: 'INITIALIZING', detail: 'Initializing ChitForge synthesis engine.', done: 0, total: poiCount });
   onProgress?.({ stage: 'READING AGENDA', detail: 'Reading committee, agenda and portfolio inputs.', done: 0, total: poiCount });
   const discovered = await discoverGeminiModels(form.apiKey);
-  const researchModel = pickModel(discovered.compatible, researchModelSelection?.modelMode, researchModelSelection?.manualModelId, MODEL_STAGES.RESEARCH) || discovered.compatible[0];
-  const reviewModel = pickModel(discovered.compatible, reviewModelSelection?.modelMode, reviewModelSelection?.manualModelId, MODEL_STAGES.REVIEW) || discovered.compatible[0];
+  const researchModel = pickModel(discovered.compatible, researchModelSelection?.modelMode, researchModelSelection?.manualModelId, MODEL_STAGES.RESEARCH);
+  const reviewModel = pickModel(discovered.compatible, reviewModelSelection?.modelMode, reviewModelSelection?.manualModelId, MODEL_STAGES.REVIEW);
+  if (!researchModel) throw new GeminiError(`Selected Research AI model ${researchModelSelection?.manualModelId || 'automatic'} is not compatible or currently usable.`, { category: 'model-unavailable' });
+  if (!reviewModel) throw new GeminiError(`Selected Review AI model ${reviewModelSelection?.manualModelId || 'automatic'} is not compatible or currently usable.`, { category: 'model-unavailable' });
   const research = await runResearch({ apiKey: form.apiKey, modelId: researchModel?.id, agenda: form.agenda, portfolioCountry: form.portfolio, countries: selectedTargets, notes: researchNotes, researchMode, thinking: researchThinking, extensiveLegalities, sliders, poiTypes, onProgress });
   const batchSize = Math.min(25, poiCount);
   const prompt = buildMissionPrompt({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount: batchSize, poiTypes, researchNotes, perCountryPoiCounts, batchContext: poiCount > batchSize ? `Batch 1 requesting ${batchSize} of global cap ${poiCount}.` : '', research });
@@ -18,7 +22,7 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
   onProgress?.({ stage: 'MAPPING TARGETS', detail: 'Mapping selected and global target opportunities.', done: 0, total: poiCount });
   onProgress?.({ stage: 'RESEARCHING EVIDENCE', detail: 'Requesting traceable source-backed evidence.', done: 0, total: poiCount });
   onProgress?.({ stage: 'ANALYZING LEGAL FRAMEWORKS', detail: 'Separating legal obligations from political commitments.', done: 0, total: poiCount });
-  let response = await callGemini(form.apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA, thinking: thinkingConfig(poiThinking), onModelStatus: (status) => onProgress?.({ stage: 'GENERATING POIs', detail: `Using ${status.model.displayName} for ${status.mode}.`, done: 0, total: poiCount }) });
+  let response = await callGemini(form.apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA, thinking: thinkingConfig(poiThinking), maxOutputTokens: estimatePoiOutputTokens(batchSize, sliders.length), requestedModelId: modelSelection?.manualModelId, onModelStatus: (status) => onProgress?.({ stage: 'GENERATING POIs', detail: `Using ${status.model.displayName} for ${status.mode}.`, done: 0, total: poiCount }) });
   let text = response.text;
   let mission = await recoverMission({ apiKey: form.apiKey, text, ctx: { form, sliders, includeFollowUp, poiCount, targetingMode, poiTypes, lengthInfo: lengthInfo(sliders.length) }, modelSelection, modelInfo: { primaryModel: response.model.displayName } });
   const duplicates = findDuplicatePoiIndexes(mission.chits);
@@ -45,7 +49,7 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
   mission = await runFactChecks({ mission, form, apiKey: form.apiKey, primaryModel: response.model, modelSelection: reviewModelSelection || modelSelection, onProgress, research });
   mission.chits = mission.chits.filter((poi) => poi.factCheck?.status !== 'FAILED').slice(0, poiCount);
   mission.research = { ...research, sources: sourceReview.sources };
-  return { ...mission, modelInfo: { model: response.model, factCheckModel: mission.metadata.factCheckModel, mode: response.mode, fallbackLog: response.fallbackLog } };
+  return { ...mission, modelInfo: { model: response.model, factCheckModel: mission.metadata.factCheckModel, mode: response.mode, fallbackLog: response.fallbackLog, trace: getGeminiMissionTrace() } };
 }
 
 export async function regenerateChit({ form, sliders, chit, existingChits, apiKey, includeFollowUp, onProgress, modelSelection }) {
@@ -93,6 +97,12 @@ async function recoverMission({ apiKey, text, ctx, modelSelection, modelInfo }) 
   throw new GeminiError("Gemini returned a response that did not match ChitForge's required format.", { category: 'schema-failure' });
 }
 
+function compactRelevantSources(poi, research) {
+  const urls = new Set((poi.evidence || []).map((e) => e.url || e.sourceUrl).filter(Boolean));
+  const selected = (research?.sources || []).filter((s) => urls.has(s.url)).slice(0, 8);
+  return (selected.length ? selected : (research?.sources || []).slice(0, 8)).map((s) => ({ id: s.id, url: s.url, title: s.title, relevantEvidence: (s.relevantEvidence || s.retrievedText || '').slice(0, 900), verificationStatus: s.verificationStatus, timeline: s.timeline }));
+}
+const factCheckCache = new Map();
 function buildFactCheckPrompt({ form, poi, pass, research }) {
   const instruction = pass === 1 ? `You are ChitForge's factual verification engine. Independently verify every factual claim. Do not rewrite the POI. Classify each claim as verified, partially_verified, disputed, unverified, or false. Check dates, statistics, policies, resolutions, treaties, legal claims, institutional actions, financial claims and source relevance. Do not assume that a source proves a claim merely because it is listed.` : `Independently verify the factual and legal claims. Do not rely on another model's conclusion. Identify unsupported, exaggerated, misleading or incorrectly classified claims. Pay particular attention to legal terminology. Do not classify something as a legal violation unless the evidence actually supports that conclusion.`;
   return `${instruction}
@@ -105,7 +115,7 @@ LEGAL FOUNDATION: ${poi.legalFoundation}
 CLASSIFICATION: ${poi.classification}
 CLASSIFICATION REASON: ${poi.classificationReason}
 EVIDENCE: ${JSON.stringify(poi.evidence)}
-RETRIEVED SOURCE PACKET: ${JSON.stringify((research?.sources || []).slice(0, 50).map((s) => ({ id: s.id, url: s.url, title: s.title, retrievedText: (s.retrievedText || s.relevantEvidence || '').slice(0, 1400) })))}
+RETRIEVED SOURCE PACKET: ${JSON.stringify(compactRelevantSources(poi, research))}
 DOCUMENTED ISSUE: ${poi.documentedIssue}
 Perform claim-level verification. Each claim must be one of SUPPORTED, UNSUPPORTED, CONTRADICTED, DATE-INVALID, LEGALITY-UNCERTAIN, SOURCE-INSUFFICIENT, or DATE-UNCERTAIN. Verify citation existence, source support, verbatim wording, freeze-date validity (${research?.queryPlan?.[0]?.freezeDate || 'none'}), country relevance, and context. Unsupported POIs should be FAILED.`;
 }
@@ -142,9 +152,13 @@ async function runFactChecks({ mission, form, apiKey, primaryModel, modelSelecti
     const poi = mission.chits[i];
     onProgress?.({ stage: 'FACT CHECK PASS 1', detail: `Fact-check pass 1 for POI ${i + 1}/${mission.chits.length}.`, done: i, total: mission.chits.length });
     try {
-      const first = await callFactCheck(apiKey, buildFactCheckPrompt({ form, poi, pass: 1, research }), { primaryModelId: primaryModel.id, modelSelection });
+      const prompt1 = buildFactCheckPrompt({ form, poi, pass: 1, research });
+      const cacheKey1 = JSON.stringify({ model: modelSelection?.manualModelId || 'auto', poi: poi.poi, evidence: poi.evidence, pass: 1 });
+      const first = factCheckCache.has(cacheKey1) ? factCheckCache.get(cacheKey1) : await dedupeInFlight(`factcheck:${cacheKey1}`, async () => { const value = await callFactCheck(apiKey, prompt1, { primaryModelId: primaryModel.id, modelSelection }); factCheckCache.set(cacheKey1, value); return value; });
       onProgress?.({ stage: 'FACT CHECK PASS 2', detail: `Fact-check pass 2 for POI ${i + 1}/${mission.chits.length}.`, done: i, total: mission.chits.length });
-      const second = await callFactCheck(apiKey, buildFactCheckPrompt({ form, poi, pass: 2, research }), { primaryModelId: primaryModel.id, modelSelection });
+      const prompt2 = buildFactCheckPrompt({ form, poi, pass: 2, research });
+      const cacheKey2 = JSON.stringify({ model: modelSelection?.manualModelId || 'auto', poi: poi.poi, evidence: poi.evidence, pass: 2 });
+      const second = factCheckCache.has(cacheKey2) ? factCheckCache.get(cacheKey2) : await dedupeInFlight(`factcheck:${cacheKey2}`, async () => { const value = await callFactCheck(apiKey, prompt2, { primaryModelId: primaryModel.id, modelSelection }); factCheckCache.set(cacheKey2, value); return value; });
       factCheckModel = second.model.displayName;
       { const combined = combineFactChecks(normalizeFactCheck(extractJson(first.text)), normalizeFactCheck(extractJson(second.text))); updated.push({ ...poi, factCheck: combined, evidence: applyFactCheckToSources(poi.evidence || [], combined) }); }
     } catch {
@@ -334,3 +348,5 @@ async function replaceDuplicatePois({ form, sliders, includeFollowUp, mission, d
   const replacement = await recoverMission({ apiKey: form.apiKey, text, ctx: { form, sliders, includeFollowUp, poiCount: duplicates.length, targetingMode: 'replacement', lengthInfo: lengthInfo(sliders.length) }, modelSelection, modelInfo: { primaryModel: response.model.displayName } });
   return { ...mission, chits: [...keep, ...replacement.chits].slice(0, poiCount) };
 }
+
+function estimatePoiOutputTokens(count, lengthSlider = 50) { return Math.min(8192, Math.max(1024, count * (220 + Math.round((lengthSlider || 0) * 3)))); }
