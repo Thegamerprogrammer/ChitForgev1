@@ -19,7 +19,7 @@ const modes = [
   ['selected_global', 'Selected + Global Research', 'Selected countries are primary targets; AI may add stronger agenda-relevant targets.'],
   ['selected_only', 'Selected Targets Only', 'Use only countries selected on the real world map.'],
 ];
-const progressStages = ['INITIALIZING', 'READING AGENDA', 'ANALYZING BACKGROUND GUIDE', 'PREPARING RESEARCH', 'SEARCHING SOURCES', 'FILTERING FREEZE DATE', 'BUILDING RESEARCH BRIEF', 'ANALYZING PORTFOLIO', 'GENERATING POIs', 'REVIEWING POIs', 'VERIFYING CITATIONS', 'CHECKING VERBATIMS', 'CALCULATING PRESSURE', 'FINALIZING CHITS', 'PREPARING DOCX'];
+const progressStages = ['INITIALIZING', 'READING AGENDA', 'PHASE 1 — RESEARCH', 'PHASE 1 — RESEARCH COMPLETE', 'PHASE 2 — POI GENERATION', 'PHASE 2 — POI GENERATION COMPLETE', 'ANALYZING BACKGROUND GUIDE', 'PREPARING RESEARCH', 'SEARCHING SOURCES', 'FILTERING FREEZE DATE', 'BUILDING RESEARCH BRIEF', 'ANALYZING PORTFOLIO', 'GENERATING POIs', 'REVIEWING POIs', 'VERIFYING CITATIONS', 'CHECKING VERBATIMS', 'CALCULATING PRESSURE', 'FINALIZING CHITS', 'PREPARING DOCX'];
 const MemoWorldMap = React.memo(WorldMap);
 
 function App() {
@@ -62,6 +62,7 @@ function App() {
   const [uiOpacity, setUiOpacity] = useState(100);
   const customBackgroundRef = useRef('');
   const sliderCommitFrame = useRef(0);
+  const missionInFlightRef = useRef(false);
   useLiquidGlassResizeObserver();
 
   const commitSlider = useCallback((key, value) => {
@@ -107,9 +108,11 @@ function App() {
   };
 
   const runGeneration = async () => {
+    if (missionInFlightRef.current) return;
+    missionInFlightRef.current = true;
     const validation = validateMissionInputs({ ...form, poiCount });
     setError(validation ? { message: validation } : null);
-    if (validation) return;
+    if (validation) { missionInFlightRef.current = false; return; }
     setBusy(true);
     setChits([]);
     setRecommendations([]);
@@ -130,6 +133,7 @@ function App() {
     } finally {
       setBusy(false);
       setStatus(null);
+      missionInFlightRef.current = false;
     }
   };
 
