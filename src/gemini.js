@@ -1,5 +1,5 @@
 import { extractGeminiText } from './responseParser.js';
-import { CHITFORGE_RESPONSE_SCHEMA, FOLLOW_UP_RESPONSE_SCHEMA, FACT_CHECK_RESPONSE_SCHEMA, classifyDiscoveredModel, compatibleModels, rankModels, selectBest, selectFactCheckModel, selectSmartRotation, MODEL_SELECTION_MODES } from './modelSelection.js';
+import { CHITFORGE_RESPONSE_SCHEMA, FOLLOW_UP_RESPONSE_SCHEMA, FACT_CHECK_RESPONSE_SCHEMA, classifyDiscoveredModel, compatibleModels, rankModels, selectBest, selectFactCheckModel, MODEL_SELECTION_MODES, MODEL_STAGES, resolveBestModel, rankModelsForStage, isRecoverableModelAccessError } from './modelSelection.js';
 
 const API_VERSION = 'v1beta';
 const BASE_URL = 'https://generativelanguage.googleapis.com';
@@ -29,6 +29,7 @@ function userMessageForStatus(status, reason) {
   if (status === 401) return 'Invalid Gemini API key.';
   if (status === 403) return 'API access denied for this Gemini key.';
   if (status === 404) return 'The selected Gemini model is unavailable.';
+  if (status === 429 && /quota|RESOURCE_EXHAUSTED|exceeded/i.test(reason || '')) return 'Selected Gemini model is unavailable for this API project. Trying an available model.';
   if (status === 429) return 'Gemini rate limit reached.';
   if (status === 500) return 'Gemini server error.';
   if (status === 503) return 'Gemini is temporarily unavailable.';
@@ -68,9 +69,13 @@ async function rawGenerate(apiKey, model, prompt, schema, { timeoutMs = 70000, n
     for (let attempt = 0; attempt < 4; attempt += 1) {
       res = await fetch(endpoint(apiKey, model.id), { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, signal: controller.signal, body: JSON.stringify(buildBody(prompt, schema, model, { nativeJson, thinking })) });
       if (res.ok || ![429, 500, 503].includes(res.status) || attempt === 3) break;
+      if (res.status === 429) {
+        const retryReason = await res.clone().text().catch(() => '');
+        if (/quota|RESOURCE_EXHAUSTED|exceeded/i.test(retryReason)) break;
+      }
       await sleep(retryDelay(attempt, res));
     }
-    if (!res.ok) { const reason = await parseErrorResponse(res); const category = (res.status === 401 || res.status === 403 || /api[_ ]?key|key not valid|API_KEY_INVALID/i.test(reason)) ? 'invalid-api-key' : res.status === 404 ? 'model-unavailable' : [429, 500, 503].includes(res.status) ? 'transient-model-failure' : `http-${res.status}`; throw new GeminiError(userMessageForStatus(res.status, reason), { category, status: res.status, reason, model: model.displayName }); }
+    if (!res.ok) { const reason = await parseErrorResponse(res); const category = (res.status === 401 || /api[_ ]?key|key not valid|API_KEY_INVALID/i.test(reason)) ? 'invalid-api-key' : res.status === 403 ? 'model-unavailable' : res.status === 404 ? 'model-unavailable' : (res.status === 400 && /model|not found|not supported/i.test(reason)) ? 'invalid-model' : (res.status === 429 && /quota|RESOURCE_EXHAUSTED|exceeded/i.test(reason)) ? 'model-quota-exhausted' : [429, 500, 503].includes(res.status) ? 'transient-model-failure' : `http-${res.status}`; throw new GeminiError(userMessageForStatus(res.status, reason), { category, status: res.status, reason, model: model.displayName }); }
     const data = await res.json();
     if (data.promptFeedback?.blockReason) throw new GeminiError(`Gemini blocked the request for safety reasons: ${data.promptFeedback.blockReason}.`, { category: 'safety-filter', reason: data.promptFeedback.blockReason, model: model.displayName });
     const text = extractGeminiText(data).trim();
@@ -81,17 +86,15 @@ async function rawGenerate(apiKey, model, prompt, schema, { timeoutMs = 70000, n
 
 export async function refreshModelCapabilities(apiKey, { force = true } = {}) { return discoverGeminiModels(apiKey, { force }); }
 
-export function pickModel(models, modelMode, manualModelId) {
-  if (modelMode === MODEL_SELECTION_MODES.ROTATION) return selectSmartRotation(models);
-  if (modelMode === MODEL_SELECTION_MODES.MANUAL) return models.find((m) => m.id === manualModelId) || selectBest(models);
-  return selectBest(models);
+export function pickModel(models, modelMode, manualModelId, stage = MODEL_STAGES.GENERATION, avoidModelIds = []) {
+  return resolveBestModel({ stage, availableModels: models, modelMode, manualModelId, avoidModelIds }) || selectBest(models);
 }
 
-export async function callGemini(apiKey, prompt, { modelMode = MODEL_SELECTION_MODES.BEST, manualModelId, schema = CHITFORGE_RESPONSE_SCHEMA, timeoutMs = 70000, thinking, onModelStatus } = {}) {
+export async function callGemini(apiKey, prompt, { modelMode = MODEL_SELECTION_MODES.BEST, manualModelId, stage = MODEL_STAGES.GENERATION, schema = CHITFORGE_RESPONSE_SCHEMA, timeoutMs = 70000, thinking, onModelStatus } = {}) {
   const discovered = await discoverGeminiModels(apiKey);
-  const ranked = discovered.compatible;
+  const ranked = rankModelsForStage(discovered.compatible, stage);
   if (!ranked.length) throw new GeminiError('No Gemini text-generation models were returned for this API key. Refresh models or check Gemini API access.', { category: 'no-generation-models' });
-  const selected = pickModel(ranked, modelMode, manualModelId) || ranked[0];
+  const selected = pickModel(ranked, modelMode, manualModelId, stage) || ranked[0];
   const fallbackLog = [];
   for (const model of [selected, ...ranked.filter((m) => m.id !== selected.id)]) {
     onModelStatus?.({ model, mode: modelMode, fallbackLog });
@@ -103,7 +106,7 @@ export async function callGemini(apiKey, prompt, { modelMode = MODEL_SELECTION_M
       }
     } catch (err) {
       if (err.category === 'invalid-api-key') throw err;
-      if (!['model-unavailable', 'transient-model-failure', 'timeout', 'network'].includes(err.category)) throw err;
+      if (!isRecoverableModelAccessError(err)) throw err;
       fallbackLog.push({ from: model.displayName, reason: err.status || err.category });
     }
   }
@@ -117,9 +120,9 @@ export async function repairJsonWithGemini(apiKey, rawText, { modelSelection, sc
 
 export async function callFactCheck(apiKey, prompt, { primaryModelId, modelSelection } = {}) {
   const discovered = await discoverGeminiModels(apiKey);
-  const model = selectFactCheckModel(discovered.compatible, primaryModelId) || pickModel(discovered.compatible, modelSelection?.modelMode, modelSelection?.manualModelId);
-  const response = await callGemini(apiKey, prompt, { modelMode: MODEL_SELECTION_MODES.MANUAL, manualModelId: model?.id, schema: FACT_CHECK_RESPONSE_SCHEMA, timeoutMs: 45000 });
+  const model = selectFactCheckModel(discovered.compatible, primaryModelId) || pickModel(discovered.compatible, modelSelection?.modelMode, modelSelection?.manualModelId, MODEL_STAGES.REVIEW);
+  const response = await callGemini(apiKey, prompt, { modelMode: MODEL_SELECTION_MODES.MANUAL, manualModelId: model?.id, stage: MODEL_STAGES.REVIEW, schema: FACT_CHECK_RESPONSE_SCHEMA, timeoutMs: 45000 });
   return response;
 }
 
-export { CHITFORGE_RESPONSE_SCHEMA, FOLLOW_UP_RESPONSE_SCHEMA, FACT_CHECK_RESPONSE_SCHEMA, MODEL_SELECTION_MODES };
+export { CHITFORGE_RESPONSE_SCHEMA, FOLLOW_UP_RESPONSE_SCHEMA, FACT_CHECK_RESPONSE_SCHEMA, MODEL_SELECTION_MODES, MODEL_STAGES };

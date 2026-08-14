@@ -5,11 +5,11 @@ const smootherstep = (x) => x * x * x * (x * (x * 6 - 15) + 10);
 const mix = (a, b, t) => a * (1 - t) + b * t;
 
 export const LIQUID_GLASS_PROFILES = {
-  panel: { width: 384, height: 240, bezelWidth: 34, glassThickness: 24, refractiveIndex: 1.5, surface: 'convex-squircle', lightAngle: -60, specularSaturation: 2.1, specularOpacity: 0.12, blurLevel: 1.1 },
-  button: { width: 220, height: 60, bezelWidth: 18, glassThickness: 15, refractiveIndex: 1.5, surface: 'convex-squircle', lightAngle: -60, specularSaturation: 2.2, specularOpacity: 0.11, blurLevel: 0.8 },
-  input: { width: 320, height: 56, bezelWidth: 16, glassThickness: 13, refractiveIndex: 1.5, surface: 'convex-squircle', lightAngle: -60, specularSaturation: 1.5, specularOpacity: 0.08, blurLevel: 1.2 },
-  slider: { width: 320, height: 52, bezelWidth: 16, glassThickness: 14, refractiveIndex: 1.5, surface: 'convex-squircle', lightAngle: -60, specularSaturation: 1.6, specularOpacity: 0.08, blurLevel: 0.8 },
-  switch: { width: 68, height: 38, bezelWidth: 14, glassThickness: 13, refractiveIndex: 1.5, surface: 'lip', lightAngle: -60, specularSaturation: 1.7, specularOpacity: 0.09, blurLevel: 0.8 },
+  panel: { width: 384, height: 240, bezelWidth: 34, glassThickness: 24, refractiveIndex: 1.5, surface: 'convex-squircle' },
+  button: { width: 220, height: 60, bezelWidth: 18, glassThickness: 15, refractiveIndex: 1.5, surface: 'convex-squircle' },
+  input: { width: 320, height: 56, bezelWidth: 16, glassThickness: 13, refractiveIndex: 1.5, surface: 'convex-squircle' },
+  slider: { width: 320, height: 52, bezelWidth: 16, glassThickness: 14, refractiveIndex: 1.5, surface: 'convex-squircle' },
+  switch: { width: 68, height: 38, bezelWidth: 14, glassThickness: 13, refractiveIndex: 1.5, surface: 'lip' },
 };
 
 export function surfaceHeight(x, surface = 'convex-squircle') {
@@ -83,13 +83,12 @@ function canvasToDataUrl(width, height, paintPixel) {
 
 export function createLiquidGlassMap(profile = {}) {
   const config = { ...LIQUID_GLASS_PROFILES.panel, ...profile };
-  const { width, height, bezelWidth, glassThickness, refractiveIndex, surface, lightAngle, specularSaturation, specularOpacity } = config;
+  const { width, height, bezelWidth, glassThickness, refractiveIndex, surface } = config;
   const key = JSON.stringify(config);
   if (mapCache.has(key)) return mapCache.get(key);
 
   const radius = Math.min(Math.min(width, height) / 2, Math.max(14, bezelWidth * 1.72));
   const bezel = Math.max(1, Math.min(bezelWidth, radius));
-  const light = normalize2d({ x: Math.cos((lightAngle * Math.PI) / 180), y: Math.sin((lightAngle * Math.PI) / 180) });
   const vectors = [];
   let maxDisplacement = 1;
 
@@ -107,11 +106,8 @@ export function createLiquidGlassMap(profile = {}) {
       const magnitude = (Math.abs(ray.x) * glassThickness + (1 - progressToFlatCenter) * glassThickness * 0.22) * bezelFalloff;
       const dx = -axis.x * magnitude * edgeCompression;
       const dy = -axis.y * magnitude * edgeCompression;
-      const facingLight = clamp(surfaceNormal.x * light.x + surfaceNormal.y * light.y, 0, 1);
-      const rim = clamp(1 - progressToFlatCenter, 0, 1);
-      const specular = clamp((facingLight ** 2.2) * specularSaturation * rim * specularOpacity, 0, 1);
       maxDisplacement = Math.max(maxDisplacement, Math.abs(dx), Math.abs(dy));
-      vectors.push({ dx, dy, specular });
+      vectors.push({ dx, dy });
     }
   }
 
@@ -124,12 +120,9 @@ export function createLiquidGlassMap(profile = {}) {
       a: 255,
     };
   });
-  const specularHref = canvasToDataUrl(width, height, (i) => {
-    const alpha = clamp(Math.round(vectors[i].specular * 255), 0, 255);
-    return { r: 255, g: 255, b: 255, a: alpha };
-  });
 
-  const result = { displacementHref, specularHref, scale: Math.round(maxDisplacement * 10) / 10, width, height, blurLevel: config.blurLevel };
+
+  const result = { displacementHref, scale: Math.round(maxDisplacement * 10) / 10, width, height };
   mapCache.set(key, result);
   return result;
 }

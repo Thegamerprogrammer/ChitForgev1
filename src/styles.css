@@ -145,7 +145,7 @@ a { color: #cfe5ff; }
 @media (max-width: 760px) { :root { --glass-radius: 24px; } .hero, .arrayHeader { display: block; } .hero, .layout, .intel, .poiWindow { margin-left: 14px; margin-right: 14px; padding-left: 16px; padding-right: 16px; } .layout { grid-template-columns: 1fr; padding: 0 0 24px; } .heroActions, .actions { justify-content: flex-start; } .mapTools { position: static; margin-bottom: 10px; } .mapPanel, .mapWrap { min-height: auto; } .typeGrid { grid-template-columns: 1fr 1fr; } .stageList { grid-template-columns: 1fr; } blockquote { font-size: 18px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; transition-duration: .001ms !important; } }
 
-/* Kube-inspired component refinement: visible environment + refractive/specular controls */
+/* Kube-inspired component refinement: visible environment + refractive controls */
 :root {
   --glass-surface: rgba(255,255,255,.145);
   --glass-surface-hover: rgba(255,255,255,.205);
@@ -693,3 +693,15 @@ button::after, .backgroundPicker::after, .sourceLink::after {
 .researchGuidePicker { display: inline-flex; align-items: center; justify-content: center; min-height: var(--button-height); padding: 0 16px; line-height: 1; text-align: center; }
 @media (max-width: 760px) { .mapLegend { grid-template-columns: 1fr; } .mapTools button { flex: 1 1 120px; } }
 .mapTools button.active { border-color: rgba(157,201,255,.62); box-shadow: 0 0 0 1px rgba(157,201,255,.26), 0 10px 26px rgba(57,119,190,.20), inset 0 1px rgba(255,255,255,.22); }
+.researchGuidePicker {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: var(--control-height);
+  padding: var(--button-padding-y) var(--button-padding-x);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.2;
+  text-align: center;
+}

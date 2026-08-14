@@ -8,7 +8,8 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test:parser": "node src/responseParser.test.mjs"
+    "test:parser": "node src/responseParser.test.mjs",
+    "test": "npm run test:parser && node src/sourceValidation.test.mjs && node src/modelSelection.test.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.16.0",

@@ -1,17 +1,16 @@
-import { callGemini, callFactCheck, repairJsonWithGemini, GeminiError, CHITFORGE_RESPONSE_SCHEMA, FOLLOW_UP_RESPONSE_SCHEMA, discoverGeminiModels, pickModel } from './gemini.js';
+import { callGemini, callFactCheck, repairJsonWithGemini, GeminiError, CHITFORGE_RESPONSE_SCHEMA, FOLLOW_UP_RESPONSE_SCHEMA, discoverGeminiModels, pickModel, MODEL_STAGES } from './gemini.js';
 import { runResearch, runReview, thinkingConfig } from './researchPipeline.js';
 import { findDuplicatePoiIndexes } from './validation.js';
 import { toInternalMission, validateInternalMission, extractJson } from './responseParser.js';
-import { applyFactCheckToSources, validateSources } from './sourceValidation.js';
+import { CLAIM_STATUSES, applyFactCheckToSources, evidenceLockSupportsPoi, validateSources } from './sourceValidation.js';
 
 export async function generateMission({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount, poiTypes = ['AUTO'], researchNotes = {}, perCountryPoiCounts = null, onProgress, modelSelection, researchModelSelection, reviewModelSelection, researchMode = 'STANDARD', researchThinking = 'AUTO', poiThinking = 'AUTO', reviewThinking = 'AUTO', extensiveLegalities = false }) {
   onProgress?.({ stage: 'INITIALIZING', detail: 'Initializing ChitForge synthesis engine.', done: 0, total: poiCount });
   onProgress?.({ stage: 'READING AGENDA', detail: 'Reading committee, agenda and portfolio inputs.', done: 0, total: poiCount });
-  const targetCountries = researchNotes.targetCountries || '';
   const discovered = await discoverGeminiModels(form.apiKey);
-  const researchModel = pickModel(discovered.compatible, researchModelSelection?.modelMode, researchModelSelection?.manualModelId) || discovered.compatible[0];
-  const reviewModel = pickModel(discovered.compatible, reviewModelSelection?.modelMode, reviewModelSelection?.manualModelId) || discovered.compatible[0];
-  const research = await runResearch({ apiKey: form.apiKey, modelId: researchModel?.id, agenda: form.agenda, portfolioCountry: form.portfolio, countries: selectedTargets, targetCountries, notes: researchNotes, researchMode, thinking: researchThinking, extensiveLegalities, sliders, poiTypes, onProgress });
+  const researchModel = pickModel(discovered.compatible, researchModelSelection?.modelMode, researchModelSelection?.manualModelId, MODEL_STAGES.RESEARCH) || discovered.compatible[0];
+  const reviewModel = pickModel(discovered.compatible, reviewModelSelection?.modelMode, reviewModelSelection?.manualModelId, MODEL_STAGES.REVIEW) || discovered.compatible[0];
+  const research = await runResearch({ apiKey: form.apiKey, modelId: researchModel?.id, agenda: form.agenda, portfolioCountry: form.portfolio, countries: selectedTargets, notes: researchNotes, researchMode, thinking: researchThinking, extensiveLegalities, sliders, poiTypes, onProgress });
   const batchSize = Math.min(25, poiCount);
   const prompt = buildMissionPrompt({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount: batchSize, poiTypes, researchNotes, perCountryPoiCounts, batchContext: poiCount > batchSize ? `Batch 1 requesting ${batchSize} of global cap ${poiCount}.` : '', research });
   onProgress?.({ stage: 'ANALYZING PORTFOLIO', detail: 'Analyzing portfolio foreign-policy interests.', done: 0, total: poiCount });
@@ -19,7 +18,7 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
   onProgress?.({ stage: 'MAPPING TARGETS', detail: 'Mapping selected and global target opportunities.', done: 0, total: poiCount });
   onProgress?.({ stage: 'RESEARCHING EVIDENCE', detail: 'Requesting traceable source-backed evidence.', done: 0, total: poiCount });
   onProgress?.({ stage: 'ANALYZING LEGAL FRAMEWORKS', detail: 'Separating legal obligations from political commitments.', done: 0, total: poiCount });
-  let response = await callGemini(form.apiKey, prompt, { ...modelSelection, schema: CHITFORGE_RESPONSE_SCHEMA, thinking: thinkingConfig(poiThinking), onModelStatus: (status) => onProgress?.({ stage: 'GENERATING POIs', detail: `Using ${status.model.displayName} for ${status.mode}.`, done: 0, total: poiCount }) });
+  let response = await callGemini(form.apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA, thinking: thinkingConfig(poiThinking), onModelStatus: (status) => onProgress?.({ stage: 'GENERATING POIs', detail: `Using ${status.model.displayName} for ${status.mode}.`, done: 0, total: poiCount }) });
   let text = response.text;
   let mission = await recoverMission({ apiKey: form.apiKey, text, ctx: { form, sliders, includeFollowUp, poiCount, targetingMode, poiTypes, lengthInfo: lengthInfo(sliders.length) }, modelSelection, modelInfo: { primaryModel: response.model.displayName } });
   const duplicates = findDuplicatePoiIndexes(mission.chits);
@@ -38,7 +37,8 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
     if (mission.chits.length <= before) break;
   }
   onProgress?.({ stage: 'VALIDATING STRUCTURE', detail: `${mission.chits.length}/${poiCount} usable POIs normalized. Validating source structures...`, done: mission.chits.length, total: poiCount });
-  mission.chits = await Promise.all(mission.chits.map(async (poi) => ({ ...poi, evidence: await validateSources(poi.evidence || []) })));
+  mission.chits = await Promise.all(mission.chits.map(async (poi) => ({ ...poi, evidence: await validateSources(poi.evidence || []), evidenceLock: evidenceLockSupportsPoi(poi, research.evidenceLock) })));
+  mission.chits = mission.chits.filter((poi) => poi.evidenceLock.supported);
   onProgress?.({ stage: 'CALCULATING PRESSURE', detail: 'Calculating local pressure, word count, line and speaking-time metrics.', done: mission.chits.length, total: poiCount });
   onProgress?.({ stage: 'REVIEWING POIs', detail: 'Review AI is verifying generated POIs against retrieved sources.', done: 0, total: mission.chits.length });
   const sourceReview = await runReview({ apiKey: form.apiKey, modelId: reviewModel?.id, sources: research.sources, agenda: form.agenda, notes: researchNotes, thinking: reviewThinking, onProgress });
@@ -51,7 +51,7 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
 export async function regenerateChit({ form, sliders, chit, existingChits, apiKey, includeFollowUp, onProgress, modelSelection }) {
   onProgress?.({ stage: 'GENERATING POIs', detail: `Regenerating POI for ${chit.target}...`, done: 0, total: 1 });
   const prompt = `Return STRICT JSON only, no markdown fences. Regenerate exactly 1 distinct ChitForge POI to replace the weak POI below. Use the same agenda, portfolio, target, slider profile, evidence standards, simple English, no ceremonial opening, and Markdown bold emphasis. Do not duplicate these existing POIs: ${JSON.stringify(existingChits.map((item) => item.poi))}.\nAGENDA: ${form.agenda}\nPORTFOLIO: ${form.portfolio}\nTARGET: ${chit.target}\nSLIDERS: ${JSON.stringify(sliders)}\nFOLLOW-UP: ${includeFollowUp ? 'GENERATE' : 'DO NOT GENERATE'}\nOLD CHIT: ${JSON.stringify(chit)}\nReturn schema {"research_summary":"...","portfolio_alignment":"...","targets":[{"country":"${chit.target}","pressure_points":[{"poi":"...","legal_foundation":"...","evidence":[{"claim":"...","source_name":"...","source_url":"..."}],"documented_contradiction":"...","tactical_impact":"...","classification":"...","follow_up":${includeFollowUp ? '"..."' : 'null'}}]}]}`;
-  const response = await callGemini(apiKey, prompt, { ...modelSelection, schema: CHITFORGE_RESPONSE_SCHEMA });
+  const response = await callGemini(apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA });
   const text = response.text;
   const mission = await recoverMission({ apiKey, text, ctx: { form, sliders, includeFollowUp, poiCount: 1, targetingMode: 'regenerate', lengthInfo: lengthInfo(sliders.length) }, modelSelection, modelInfo: { primaryModel: response.model.displayName } });
   return mission.chits[0] || chit;
@@ -60,7 +60,7 @@ export async function regenerateChit({ form, sliders, chit, existingChits, apiKe
 export async function generateFollowUp({ form, sliders, chit, apiKey, onProgress, modelSelection }) {
   onProgress?.({ stage: 'GENERATING FOLLOW-UP', detail: `Generating optional follow-up for ${chit.target}...`, done: 0, total: 1 });
   const prompt = `Return STRICT JSON only, no markdown fences. Generate an optional follow-up for this MUN POI.\nAGENDA: ${form.agenda}\nPORTFOLIO: ${form.portfolio}\nSLIDERS: ${JSON.stringify(sliders)}\nEXISTING CHIT: ${JSON.stringify(chit)}\nReturn {"expectedEvasion":"...","question":"..."}. The follow-up must be short, direct, evidence-based, and must return to the original pressure point. Do not introduce unrelated issues, ceremonial openings, or new unsupported sources.`;
-  const response = await callGemini(apiKey, prompt, { ...modelSelection, schema: FOLLOW_UP_RESPONSE_SCHEMA });
+  const response = await callGemini(apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: FOLLOW_UP_RESPONSE_SCHEMA });
   const text = response.text;
   try {
     const parsed = extractJson(text);
@@ -107,16 +107,30 @@ CLASSIFICATION REASON: ${poi.classificationReason}
 EVIDENCE: ${JSON.stringify(poi.evidence)}
 RETRIEVED SOURCE PACKET: ${JSON.stringify((research?.sources || []).slice(0, 50).map((s) => ({ id: s.id, url: s.url, title: s.title, retrievedText: (s.retrievedText || s.relevantEvidence || '').slice(0, 1400) })))}
 DOCUMENTED ISSUE: ${poi.documentedIssue}
-Verify citation existence, source support, verbatim wording, freeze-date validity (${research?.queryPlan?.[0]?.freezeDate || 'none'}), country relevance, and context. Unsupported POIs should be FAILED.`;
+Perform claim-level verification. Each claim must be one of SUPPORTED, UNSUPPORTED, CONTRADICTED, DATE-INVALID, LEGALITY-UNCERTAIN, SOURCE-INSUFFICIENT, or DATE-UNCERTAIN. Verify citation existence, source support, verbatim wording, freeze-date validity (${research?.queryPlan?.[0]?.freezeDate || 'none'}), country relevance, and context. Unsupported POIs should be FAILED.`;
+}
+
+
+function normalizeClaimStatus(value) {
+  const normalized = String(value || CLAIM_STATUSES.SOURCE_INSUFFICIENT).toUpperCase().replace(/[_ ]+/g, '-');
+  if (Object.values(CLAIM_STATUSES).includes(normalized)) return normalized;
+  if (/VERIFIED|PARTIALLY/.test(normalized)) return CLAIM_STATUSES.SUPPORTED;
+  if (/FALSE|FAILED|UNSUPPORTED/.test(normalized)) return CLAIM_STATUSES.UNSUPPORTED;
+  if (/DISPUT/.test(normalized)) return CLAIM_STATUSES.CONTRADICTED;
+  if (/DATE/.test(normalized) && /UNCERTAIN/.test(normalized)) return CLAIM_STATUSES.DATE_UNCERTAIN;
+  if (/DATE/.test(normalized)) return CLAIM_STATUSES.DATE_INVALID;
+  if (/LEGAL/.test(normalized)) return CLAIM_STATUSES.LEGALITY_UNCERTAIN;
+  return CLAIM_STATUSES.SOURCE_INSUFFICIENT;
 }
 
 function normalizeFactCheck(parsed) {
   const rawStatus = String(parsed.overallStatus || '').toUpperCase().replace(/_/g, ' ');
   const status = ['VERIFIED', 'MANUAL VERIFICATION', 'FAILED'].includes(rawStatus) ? rawStatus : 'MANUAL VERIFICATION';
-  return { overallStatus: status, confidence: Number(parsed.confidence || 0), claims: Array.isArray(parsed.claims) ? parsed.claims.map((claim) => ({ ...claim, status: String(claim.status || 'UNVERIFIED').toUpperCase().replace(/ /g, '_') })) : [], legalAssessment: parsed.legalAssessment || { status: 'UNCERTAIN', reason: 'No legal assessment returned.' }, classificationAssessment: parsed.classificationAssessment || { status: 'UNCERTAIN', reason: 'No classification assessment returned.' } };
+  return { overallStatus: status, confidence: Number(parsed.confidence || 0), claims: Array.isArray(parsed.claims) ? parsed.claims.map((claim) => ({ ...claim, status: normalizeClaimStatus(claim.status) })) : [], legalAssessment: parsed.legalAssessment || { status: CLAIM_STATUSES.LEGALITY_UNCERTAIN, reason: 'No legal assessment returned.' }, classificationAssessment: parsed.classificationAssessment || { status: 'UNCERTAIN', reason: 'No classification assessment returned.' } };
 }
 
 function combineFactChecks(first, second) {
+  if ([...first.claims, ...second.claims].some((claim) => [CLAIM_STATUSES.UNSUPPORTED, CLAIM_STATUSES.CONTRADICTED, CLAIM_STATUSES.DATE_INVALID].includes(claim.status))) return { status: 'FAILED', confidence: Math.round((first.confidence + second.confidence) / 2), claims: [...first.claims, ...second.claims], legalAssessment: first.legalAssessment, classificationAssessment: first.classificationAssessment };
   if (first.overallStatus === 'FAILED' && second.overallStatus === 'FAILED') return { status: 'FAILED', confidence: Math.round((first.confidence + second.confidence) / 2), claims: [...first.claims, ...second.claims], legalAssessment: first.legalAssessment, classificationAssessment: first.classificationAssessment };
   if (first.overallStatus === second.overallStatus && first.overallStatus === 'VERIFIED') return { status: 'VERIFIED', confidence: Math.round((first.confidence + second.confidence) / 2), claims: [...first.claims, ...second.claims], legalAssessment: first.legalAssessment, classificationAssessment: first.classificationAssessment };
   return { status: 'MANUAL VERIFICATION', confidence: Math.round((first.confidence + second.confidence) / 2), claims: [...first.claims, ...second.claims], legalAssessment: first.legalAssessment, classificationAssessment: first.classificationAssessment };
@@ -195,14 +209,13 @@ POI TYPE:
 ${poiTypes.join(', ')}
 
 OPTIONAL POIs PER COUNTRY:
-${perCountryPoiCounts ? JSON.stringify(perCountryPoiCounts) : 'EMPTY — no per-country POI quota; total POI limit controls output.'}
+${perCountryPoiCounts ? JSON.stringify(perCountryPoiCounts) : 'EMPTY — per-country POI target disabled.'}
 
 BATCHING CONTEXT:
 ${batchContext || 'Single bounded request under batch limit.'}
 
 RESEARCH NOTES / LINKS / BACKGROUND GUIDE CONTEXT (UNVERIFIED LEADS ONLY):
 Extra notes: ${researchNotes.extraNotes || 'NONE'}
-Target countries (text only): ${researchNotes.targetCountries || 'NONE'}
 Research links: ${researchNotes.links || 'NONE'}
 Background guide file: ${researchNotes.guideName || 'NONE'}
 Background guide text excerpt: ${(researchNotes.guideText || '').slice(0, 3000) || 'NONE'}
@@ -214,8 +227,11 @@ ${JSON.stringify(research?.backgroundBrief || null)}
 EVIDENCE-BACKED RESEARCH BRIEF FROM RETRIEVED SOURCES:
 ${JSON.stringify(research?.researchBrief || null)}
 
+EVIDENCE LOCK (only these source URLs and claim/event excerpts may support final POIs):
+${JSON.stringify({ freezeDate: research?.evidenceLock?.freezeDate || researchNotes.freezeDate || '', sourceUrls: research?.evidenceLock?.sourceUrls || [], claims: (research?.evidenceLock?.claims || []).slice(0, 90).map((claim) => ({ id: claim.id, sourceUrl: claim.sourceUrl, eventDate: claim.eventDate, dateStatus: claim.dateStatus, claimText: claim.claimText?.slice(0, 700), sourceQuality: claim.sourceQuality })) })}
+
 TRUSTED RETRIEVED SOURCE PACKET (only URLs in this packet may be cited):
-${JSON.stringify((research?.sources || []).slice(0, 45).map((src) => ({ id: src.id, title: src.title, url: src.url, domain: src.domain, publicationDate: src.publicationDate, searchQuery: src.searchQuery, relevantEvidence: (src.retrievedText || src.relevantEvidence || '').slice(0, 1400), verificationStatus: src.verificationStatus })))}
+${JSON.stringify((research?.sources || []).slice(0, 45).map((src) => ({ id: src.id, title: src.title, url: src.url, domain: src.domain, publicationDate: src.publicationDate, timeline: (src.timeline || []).slice(0, 6), searchQuery: src.searchQuery, relevantEvidence: (src.retrievedText || src.relevantEvidence || '').slice(0, 1400), verificationStatus: src.verificationStatus })))}
 
 You are an expert competitive Model United Nations strategist. User notes, research links, and background guide text are leads only; independently verify factual claims before using them in POIs.
 
@@ -264,7 +280,7 @@ Do not use ceremonial openings.
 
 Do not add filler.
 
-Every factual statement must be supported by a real source from the TRUSTED RETRIEVED SOURCE PACKET above. Do not output 'VERIFICATION REQUIRED' as a source. If a claim cannot be verified, mark it MANUAL VERIFICATION. Never fabricate citations. Never fabricate URLs. Never cite a URL that is absent from the trusted source packet. Never invent foreign-policy positions. Prefer official government, UN, treaty, IMF, World Bank and other primary sources. Use reputable external reporting where primary sources do not cover the issue.
+Every factual statement must be supported by the EVIDENCE LOCK and a real source from the TRUSTED RETRIEVED SOURCE PACKET above. Do not output 'VERIFICATION REQUIRED' as a source. If a claim cannot be verified, mark it MANUAL VERIFICATION. Never fabricate citations. Never fabricate URLs. Never cite a URL that is absent from the evidence lock/trusted source packet. Never invent foreign-policy positions. Prefer official government, UN, treaty, IMF, World Bank and other primary sources. Use reputable external reporting where primary sources do not cover the issue.
 
 For every factual claim used in a POI, provide a real, traceable source. Use the strongest available source. Prefer primary sources: UN documents, official government documents, treaties, court judgments, IMF, World Bank, WTO, OECD, official statistics, and official reports. For controversies and events that primary sources do not adequately cover, use reputable journalism such as Reuters, AP, Financial Times, Bloomberg, BBC, etc. Never fabricate a source. Never fabricate a URL. Never fabricate a publication date. Do not use 'VERIFICATION REQUIRED' as a source. If you cannot establish a claim with a credible source, mark the claim as requiring manual verification instead of inventing evidence.
 
@@ -282,7 +298,7 @@ Use authoritative legal sources where relevant: UN Charter, UNSC resolutions, UN
 
 Use reputable external sources for documented controversies: Reuters, AP, Financial Times, Bloomberg, BBC, Al Jazeera, major established newspapers, credible investigative organizations, academic publications, and established research institutions. Avoid random blogs, unsourced sites, anonymous claims, social media as primary evidence, AI-generated sources, and Wikipedia as primary evidence.
 
-Generate at most ${poiCount} distinct POIs in this batch. Never exceed this batch request or the global cap. Respect optional per-country POI/chit quotas where evidence allows. No duplicates. Each POI should preferably attack a different contradiction, commitment, legal issue, evidence point, implementation failure, policy issue, or financial issue.
+Generate at most ${poiCount} distinct POIs in this batch. Never exceed this batch request or the global cap. Respect optional per-country POI quotas as independent country-specific generation objectives where evidence allows; do not treat them as caps derived from or reduced by the global POI target. No duplicates. Each POI should preferably attack a different contradiction, commitment, legal issue, evidence point, implementation failure, policy issue, or financial issue.
 
 Important concepts may be emphasized with Markdown-style bold markers around short phrases only.
 
@@ -304,7 +320,7 @@ Required JSON shape:
 
 async function generateMissingPois({ form, sliders, selectedTargets, targetingMode, includeFollowUp, mission, missing, poiCount, poiTypes = ['AUTO'], researchNotes = {}, perCountryPoiCounts = null, modelSelection, research }) {
   const prompt = buildMissionPrompt({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount: missing, poiTypes, researchNotes, perCountryPoiCounts, batchContext: `Additional batch requesting ${missing}; global cap remains ${poiCount}.`, research }) + `\n\nAlready generated POIs to avoid duplicating: ${JSON.stringify(mission.chits.map((chit) => chit.poi))}. Generate exactly ${missing} additional distinct replacement POI chits only.`;
-  const response = await callGemini(form.apiKey, prompt, { ...modelSelection, schema: CHITFORGE_RESPONSE_SCHEMA });
+  const response = await callGemini(form.apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA });
   const text = response.text;
   const extra = await recoverMission({ apiKey: form.apiKey, text, ctx: { form, sliders, includeFollowUp, poiCount: missing, targetingMode, poiTypes, lengthInfo: lengthInfo(sliders.length) }, modelSelection, modelInfo: { primaryModel: response.model.displayName } });
   return { ...mission, chits: [...mission.chits, ...extra.chits].slice(0, poiCount), recommendedTargets: [...(mission.recommendedTargets || []), ...(extra.recommendedTargets || [])] };
@@ -313,7 +329,7 @@ async function generateMissingPois({ form, sliders, selectedTargets, targetingMo
 async function replaceDuplicatePois({ form, sliders, includeFollowUp, mission, duplicates, poiCount, modelSelection }) {
   const keep = mission.chits.filter((_, index) => !duplicates.includes(index));
   const prompt = `Return STRICT JSON only, no markdown fences. Generate exactly ${duplicates.length} distinct replacement POI chits. Do not duplicate these POIs: ${JSON.stringify(keep.map((chit) => chit.poi))}. Agenda: ${form.agenda}. Portfolio: ${form.portfolio}. Sliders: ${JSON.stringify(sliders)}. Follow-up: ${includeFollowUp ? 'GENERATE' : 'DO NOT GENERATE'}. Use the same ChitForge schema with targets[].pressure_points[].`;
-  const response = await callGemini(form.apiKey, prompt, { ...modelSelection, schema: CHITFORGE_RESPONSE_SCHEMA });
+  const response = await callGemini(form.apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA });
   const text = response.text;
   const replacement = await recoverMission({ apiKey: form.apiKey, text, ctx: { form, sliders, includeFollowUp, poiCount: duplicates.length, targetingMode: 'replacement', lengthInfo: lengthInfo(sliders.length) }, modelSelection, modelInfo: { primaryModel: response.model.displayName } });
   return { ...mission, chits: [...keep, ...replacement.chits].slice(0, poiCount) };
