@@ -9,7 +9,7 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "test:parser": "node src/responseParser.test.mjs",
-    "test": "npm run test:parser && node src/sourceValidation.test.mjs && node src/modelSelection.test.mjs && node src/modelRouting.test.mjs"
+    "test": "npm run test:parser && node src/sourceValidation.test.mjs && node src/modelSelection.test.mjs && node src/modelRouting.test.mjs && node src/geminiTrace.test.mjs && node src/missionOrchestration.test.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.16.0",

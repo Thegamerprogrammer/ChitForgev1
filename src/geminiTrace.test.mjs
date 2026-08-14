@@ -1,0 +1,22 @@
+import assert from 'node:assert/strict';
+import { startGeminiMissionTrace, createRequestRecord, finishRequestRecord, getGeminiMissionTrace, firstQuotaFailure, missionRequestReport, dedupeInFlight } from './geminiTrace.js';
+
+startGeminiMissionTrace('trace-test');
+const first = createRequestRecord({ stage: 'research', operation: 'grounded-search', actualModelId: 'gemini-a', attempt: 1, usesSearchGrounding: true });
+finishRequestRecord(first, { ok: false, status: 429, reason: 'RESOURCE_EXHAUSTED quota', failureCategory: 'RESOURCE_EXHAUSTED_UNKNOWN' });
+const second = createRequestRecord({ stage: 'generation', operation: 'poi-generation', actualModelId: 'gemini-b', attempt: 1 });
+finishRequestRecord(second, { ok: true, status: 200 });
+const trace = getGeminiMissionTrace();
+assert.equal(firstQuotaFailure(trace).requestId, first.requestId);
+const report = missionRequestReport(trace);
+assert.equal(report.first429.operation, 'grounded-search');
+assert.equal(report.first429.stage, 'research');
+assert.equal(report.first429.actualModelId, 'gemini-a');
+assert.equal(report.first429.requestNumber, 1);
+assert.equal(report.counters.research, 1);
+assert.equal(report.counters.generation, 1);
+assert.equal(report.counters.review, 0);
+let calls = 0;
+await Promise.all([dedupeInFlight('same', async () => { calls += 1; return 'ok'; }), dedupeInFlight('same', async () => { calls += 1; return 'duplicate'; })]);
+assert.equal(calls, 1, 'in-flight dedup prevents duplicate identical Gemini work');
+console.log('gemini trace tests passed');

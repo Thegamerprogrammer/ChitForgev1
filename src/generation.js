@@ -14,7 +14,9 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
   const reviewModel = pickModel(discovered.compatible, reviewModelSelection?.modelMode, reviewModelSelection?.manualModelId, MODEL_STAGES.REVIEW);
   if (!researchModel) throw new GeminiError(`Selected Research AI model ${researchModelSelection?.manualModelId || 'automatic'} is not compatible or currently usable.`, { category: 'model-unavailable' });
   if (!reviewModel) throw new GeminiError(`Selected Review AI model ${reviewModelSelection?.manualModelId || 'automatic'} is not compatible or currently usable.`, { category: 'model-unavailable' });
+  onProgress?.({ stage: 'PHASE 1 — RESEARCH', detail: 'Research phase started. Generation and review are waiting.', done: 0, total: 1 });
   const research = await runResearch({ apiKey: form.apiKey, modelId: researchModel?.id, agenda: form.agenda, portfolioCountry: form.portfolio, countries: selectedTargets, notes: researchNotes, researchMode, thinking: researchThinking, extensiveLegalities, sliders, poiTypes, onProgress });
+  onProgress?.({ stage: 'PHASE 1 — RESEARCH COMPLETE', detail: 'Research packet and evidence lock complete. Starting POI generation.', done: 1, total: 1 });
   const batchSize = Math.min(25, poiCount);
   const prompt = buildMissionPrompt({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount: batchSize, poiTypes, researchNotes, perCountryPoiCounts, batchContext: poiCount > batchSize ? `Batch 1 requesting ${batchSize} of global cap ${poiCount}.` : '', research });
   onProgress?.({ stage: 'ANALYZING PORTFOLIO', detail: 'Analyzing portfolio foreign-policy interests.', done: 0, total: poiCount });
@@ -22,7 +24,8 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
   onProgress?.({ stage: 'MAPPING TARGETS', detail: 'Mapping selected and global target opportunities.', done: 0, total: poiCount });
   onProgress?.({ stage: 'RESEARCHING EVIDENCE', detail: 'Requesting traceable source-backed evidence.', done: 0, total: poiCount });
   onProgress?.({ stage: 'ANALYZING LEGAL FRAMEWORKS', detail: 'Separating legal obligations from political commitments.', done: 0, total: poiCount });
-  let response = await callGemini(form.apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA, thinking: thinkingConfig(poiThinking), maxOutputTokens: estimatePoiOutputTokens(batchSize, sliders.length), requestedModelId: modelSelection?.manualModelId, onModelStatus: (status) => onProgress?.({ stage: 'GENERATING POIs', detail: `Using ${status.model.displayName} for ${status.mode}.`, done: 0, total: poiCount }) });
+  onProgress?.({ stage: 'PHASE 2 — POI GENERATION', detail: 'Generating POIs from completed research packet.', done: 0, total: poiCount });
+  let response = await callGemini(form.apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA, thinking: thinkingConfig(poiThinking), maxOutputTokens: estimatePoiOutputTokens(batchSize, sliders.length), requestedModelId: modelSelection?.manualModelId, operation: 'poi-generation', onModelStatus: (status) => onProgress?.({ stage: 'GENERATING POIs', detail: `Using ${status.model.displayName} for ${status.mode}.`, done: 0, total: poiCount }) });
   let text = response.text;
   let mission = await recoverMission({ apiKey: form.apiKey, text, ctx: { form, sliders, includeFollowUp, poiCount, targetingMode, poiTypes, lengthInfo: lengthInfo(sliders.length) }, modelSelection, modelInfo: { primaryModel: response.model.displayName } });
   const duplicates = findDuplicatePoiIndexes(mission.chits);
@@ -40,12 +43,13 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
     if (dupes.length) mission.chits = mission.chits.filter((_, index) => !dupes.includes(index));
     if (mission.chits.length <= before) break;
   }
+  onProgress?.({ stage: 'PHASE 2 — POI GENERATION COMPLETE', detail: 'All POI generation batches finished. Starting review.', done: mission.chits.length, total: poiCount });
   onProgress?.({ stage: 'VALIDATING STRUCTURE', detail: `${mission.chits.length}/${poiCount} usable POIs normalized. Validating source structures...`, done: mission.chits.length, total: poiCount });
   mission.chits = await Promise.all(mission.chits.map(async (poi) => ({ ...poi, evidence: await validateSources(poi.evidence || []), evidenceLock: evidenceLockSupportsPoi(poi, research.evidenceLock) })));
   mission.chits = mission.chits.filter((poi) => poi.evidenceLock.supported);
   onProgress?.({ stage: 'CALCULATING PRESSURE', detail: 'Calculating local pressure, word count, line and speaking-time metrics.', done: mission.chits.length, total: poiCount });
   onProgress?.({ stage: 'REVIEWING POIs', detail: 'Review AI is verifying generated POIs against retrieved sources.', done: 0, total: mission.chits.length });
-  const sourceReview = await runReview({ apiKey: form.apiKey, modelId: reviewModel?.id, sources: research.sources, agenda: form.agenda, notes: researchNotes, thinking: reviewThinking, onProgress });
+  const sourceReview = await runReview({ apiKey: form.apiKey, modelId: reviewModel?.id, sources: research.sources, pois: mission.chits, agenda: form.agenda, notes: researchNotes, research, thinking: reviewThinking, onProgress });
   mission = await runFactChecks({ mission, form, apiKey: form.apiKey, primaryModel: response.model, modelSelection: reviewModelSelection || modelSelection, onProgress, research });
   mission.chits = mission.chits.filter((poi) => poi.factCheck?.status !== 'FAILED').slice(0, poiCount);
   mission.research = { ...research, sources: sourceReview.sources };
@@ -55,7 +59,7 @@ export async function generateMission({ form, sliders, selectedTargets, targetin
 export async function regenerateChit({ form, sliders, chit, existingChits, apiKey, includeFollowUp, onProgress, modelSelection }) {
   onProgress?.({ stage: 'GENERATING POIs', detail: `Regenerating POI for ${chit.target}...`, done: 0, total: 1 });
   const prompt = `Return STRICT JSON only, no markdown fences. Regenerate exactly 1 distinct ChitForge POI to replace the weak POI below. Use the same agenda, portfolio, target, slider profile, evidence standards, simple English, no ceremonial opening, and Markdown bold emphasis. Do not duplicate these existing POIs: ${JSON.stringify(existingChits.map((item) => item.poi))}.\nAGENDA: ${form.agenda}\nPORTFOLIO: ${form.portfolio}\nTARGET: ${chit.target}\nSLIDERS: ${JSON.stringify(sliders)}\nFOLLOW-UP: ${includeFollowUp ? 'GENERATE' : 'DO NOT GENERATE'}\nOLD CHIT: ${JSON.stringify(chit)}\nReturn schema {"research_summary":"...","portfolio_alignment":"...","targets":[{"country":"${chit.target}","pressure_points":[{"poi":"...","legal_foundation":"...","evidence":[{"claim":"...","source_name":"...","source_url":"..."}],"documented_contradiction":"...","tactical_impact":"...","classification":"...","follow_up":${includeFollowUp ? '"..."' : 'null'}}]}]}`;
-  const response = await callGemini(apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA });
+  const response = await callGemini(apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA, operation: 'regenerate-poi' });
   const text = response.text;
   const mission = await recoverMission({ apiKey, text, ctx: { form, sliders, includeFollowUp, poiCount: 1, targetingMode: 'regenerate', lengthInfo: lengthInfo(sliders.length) }, modelSelection, modelInfo: { primaryModel: response.model.displayName } });
   return mission.chits[0] || chit;
@@ -64,7 +68,7 @@ export async function regenerateChit({ form, sliders, chit, existingChits, apiKe
 export async function generateFollowUp({ form, sliders, chit, apiKey, onProgress, modelSelection }) {
   onProgress?.({ stage: 'GENERATING FOLLOW-UP', detail: `Generating optional follow-up for ${chit.target}...`, done: 0, total: 1 });
   const prompt = `Return STRICT JSON only, no markdown fences. Generate an optional follow-up for this MUN POI.\nAGENDA: ${form.agenda}\nPORTFOLIO: ${form.portfolio}\nSLIDERS: ${JSON.stringify(sliders)}\nEXISTING CHIT: ${JSON.stringify(chit)}\nReturn {"expectedEvasion":"...","question":"..."}. The follow-up must be short, direct, evidence-based, and must return to the original pressure point. Do not introduce unrelated issues, ceremonial openings, or new unsupported sources.`;
-  const response = await callGemini(apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: FOLLOW_UP_RESPONSE_SCHEMA });
+  const response = await callGemini(apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: FOLLOW_UP_RESPONSE_SCHEMA, operation: 'follow-up' });
   const text = response.text;
   try {
     const parsed = extractJson(text);
@@ -334,7 +338,7 @@ Required JSON shape:
 
 async function generateMissingPois({ form, sliders, selectedTargets, targetingMode, includeFollowUp, mission, missing, poiCount, poiTypes = ['AUTO'], researchNotes = {}, perCountryPoiCounts = null, modelSelection, research }) {
   const prompt = buildMissionPrompt({ form, sliders, selectedTargets, targetingMode, includeFollowUp, poiCount: missing, poiTypes, researchNotes, perCountryPoiCounts, batchContext: `Additional batch requesting ${missing}; global cap remains ${poiCount}.`, research }) + `\n\nAlready generated POIs to avoid duplicating: ${JSON.stringify(mission.chits.map((chit) => chit.poi))}. Generate exactly ${missing} additional distinct replacement POI chits only.`;
-  const response = await callGemini(form.apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA });
+  const response = await callGemini(form.apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA, operation: 'missing-poi-batch' });
   const text = response.text;
   const extra = await recoverMission({ apiKey: form.apiKey, text, ctx: { form, sliders, includeFollowUp, poiCount: missing, targetingMode, poiTypes, lengthInfo: lengthInfo(sliders.length) }, modelSelection, modelInfo: { primaryModel: response.model.displayName } });
   return { ...mission, chits: [...mission.chits, ...extra.chits].slice(0, poiCount), recommendedTargets: [...(mission.recommendedTargets || []), ...(extra.recommendedTargets || [])] };
@@ -343,7 +347,7 @@ async function generateMissingPois({ form, sliders, selectedTargets, targetingMo
 async function replaceDuplicatePois({ form, sliders, includeFollowUp, mission, duplicates, poiCount, modelSelection }) {
   const keep = mission.chits.filter((_, index) => !duplicates.includes(index));
   const prompt = `Return STRICT JSON only, no markdown fences. Generate exactly ${duplicates.length} distinct replacement POI chits. Do not duplicate these POIs: ${JSON.stringify(keep.map((chit) => chit.poi))}. Agenda: ${form.agenda}. Portfolio: ${form.portfolio}. Sliders: ${JSON.stringify(sliders)}. Follow-up: ${includeFollowUp ? 'GENERATE' : 'DO NOT GENERATE'}. Use the same ChitForge schema with targets[].pressure_points[].`;
-  const response = await callGemini(form.apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA });
+  const response = await callGemini(form.apiKey, prompt, { ...modelSelection, stage: MODEL_STAGES.GENERATION, schema: CHITFORGE_RESPONSE_SCHEMA, operation: 'duplicate-replacement' });
   const text = response.text;
   const replacement = await recoverMission({ apiKey: form.apiKey, text, ctx: { form, sliders, includeFollowUp, poiCount: duplicates.length, targetingMode: 'replacement', lengthInfo: lengthInfo(sliders.length) }, modelSelection, modelInfo: { primaryModel: response.model.displayName } });
   return { ...mission, chits: [...keep, ...replacement.chits].slice(0, poiCount) };

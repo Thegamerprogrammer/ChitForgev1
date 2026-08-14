@@ -1,6 +1,6 @@
 import { extractGeminiText } from './responseParser.js';
 import { createRequestRecord, finishRequestRecord, requestSizeOf, classifyGeminiError, isModelQuarantined, getGeminiMissionTrace } from './geminiTrace.js';
-import { CHITFORGE_RESPONSE_SCHEMA, FOLLOW_UP_RESPONSE_SCHEMA, FACT_CHECK_RESPONSE_SCHEMA, classifyDiscoveredModel, compatibleModels, rankModels, selectBest, selectFactCheckModel, MODEL_SELECTION_MODES, MODEL_STAGES, resolveBestModel, rankModelsForStage, isRecoverableModelAccessError } from './modelSelection.js';
+import { CHITFORGE_RESPONSE_SCHEMA, FOLLOW_UP_RESPONSE_SCHEMA, FACT_CHECK_RESPONSE_SCHEMA, classifyDiscoveredModel, compatibleModels, rankModels, selectBest, MODEL_SELECTION_MODES, MODEL_STAGES, resolveBestModel, resolveModelPool, isRecoverableModelAccessError } from './modelSelection.js';
 
 const API_VERSION = 'v1beta';
 const BASE_URL = 'https://generativelanguage.googleapis.com';
@@ -63,13 +63,13 @@ function buildBody(prompt, schema, model, { nativeJson = true, thinking, maxOutp
   return { contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig };
 }
 
-async function rawGenerate(apiKey, model, prompt, schema, { timeoutMs = 70000, nativeJson = true, thinking, stage = MODEL_STAGES.GENERATION, requestedModelId, resolvedModelId, maxOutputTokens } = {}) {
+async function rawGenerate(apiKey, model, prompt, schema, { timeoutMs = 70000, nativeJson = true, thinking, stage = MODEL_STAGES.GENERATION, requestedModelId, resolvedModelId, maxOutputTokens, operation = 'generateContent' } = {}) {
   const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     let res;
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const body = buildBody(prompt, schema, model, { nativeJson, thinking, maxOutputTokens });
-      const record = createRequestRecord({ stage, requestedModelId, resolvedModelId, actualModelId: model.id, cache: 'MISS', attempt: attempt + 1, inputSize: requestSizeOf(prompt), maxOutputTokens: body.generationConfig.maxOutputTokens, usesSearchGrounding: false });
+      const record = createRequestRecord({ stage, operation, requestedModelId, resolvedModelId, actualModelId: model.id, cache: 'MISS', attempt: attempt + 1, inputSize: requestSizeOf(prompt), maxOutputTokens: body.generationConfig.maxOutputTokens, usesSearchGrounding: false });
       res = await fetch(endpoint(apiKey, model.id), { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, signal: controller.signal, body: JSON.stringify(body) });
       if (res.ok) finishRequestRecord(record, { ok: true, status: res.status }); else finishRequestRecord(record, { ok: false, status: res.status, reason: await res.clone().text().catch(() => ''), failureCategory: classifyGeminiError({ status: res.status }, '') });
       if (res.ok || ![429, 500, 503].includes(res.status) || attempt === 3) break;
@@ -96,9 +96,11 @@ export function pickModel(models, modelMode, manualModelId, stage = MODEL_STAGES
   return resolved || selectBest(models.filter((m) => !avoidModelIds.includes(m.id) && !isModelQuarantined(m.id)));
 }
 
-export async function callGemini(apiKey, prompt, { modelMode = MODEL_SELECTION_MODES.BEST, manualModelId, stage = MODEL_STAGES.GENERATION, schema = CHITFORGE_RESPONSE_SCHEMA, timeoutMs = 70000, thinking, onModelStatus, requestedModelId = manualModelId, maxOutputTokens } = {}) {
+export async function callGemini(apiKey, prompt, { modelMode = MODEL_SELECTION_MODES.BEST, manualModelId, stage = MODEL_STAGES.GENERATION, schema = CHITFORGE_RESPONSE_SCHEMA, timeoutMs = 70000, thinking, onModelStatus, requestedModelId = manualModelId, maxOutputTokens, operation = 'generateContent' } = {}) {
   const discovered = await discoverGeminiModels(apiKey);
-  const ranked = rankModelsForStage(discovered.compatible, stage).filter((m) => modelMode === MODEL_SELECTION_MODES.MANUAL || !isModelQuarantined(m.id));
+  const avoidModelIds = modelMode === MODEL_SELECTION_MODES.MANUAL ? [] : discovered.compatible.filter((m) => isModelQuarantined(m.id)).map((m) => m.id);
+  const pool = resolveModelPool({ stage, availableModels: discovered.compatible, avoidModelIds });
+  const ranked = modelMode === MODEL_SELECTION_MODES.MANUAL ? pool.candidates : pool.candidates.filter((m) => !isModelQuarantined(m.id));
   if (!ranked.length) throw new GeminiError('No Gemini text-generation models were returned for this API key. Refresh models or check Gemini API access.', { category: 'no-generation-models' });
   const selected = pickModel(ranked, modelMode, manualModelId, stage);
   if (!selected) throw new GeminiError(modelMode === MODEL_SELECTION_MODES.MANUAL ? `Selected Gemini model ${manualModelId} is not compatible with ${stage} or is not currently discovered for this API key.` : 'No compatible Gemini model is currently usable for this stage.', { category: 'model-unavailable', diagnostic: debugDiagnostic({ category: 'model-unavailable', model: manualModelId, trace: getGeminiMissionTrace() }) });
@@ -107,9 +109,9 @@ export async function callGemini(apiKey, prompt, { modelMode = MODEL_SELECTION_M
   for (const model of candidates) {
     onModelStatus?.({ model, mode: modelMode, fallbackLog });
     try {
-      try { return { text: await rawGenerate(apiKey, model, prompt, schema, { timeoutMs, nativeJson: true, thinking, stage, requestedModelId, resolvedModelId: selected.id, maxOutputTokens }), model, mode: modelMode, fallbackLog, usedNativeJson: true }; }
+      try { return { text: await rawGenerate(apiKey, model, prompt, schema, { timeoutMs, nativeJson: true, thinking, stage, requestedModelId, resolvedModelId: selected.id, maxOutputTokens, operation }), model, mode: modelMode, fallbackLog, usedNativeJson: true }; }
       catch (err) {
-        if (err.category === 'http-400') { fallbackLog.push({ from: model.displayName, reason: 'structured-json-request-failed; retried plain JSON' }); return { text: await rawGenerate(apiKey, model, prompt, schema, { timeoutMs, nativeJson: false, thinking, stage, requestedModelId, resolvedModelId: selected.id, maxOutputTokens }), model, mode: modelMode, fallbackLog, usedNativeJson: false }; }
+        if (err.category === 'http-400') { fallbackLog.push({ from: model.displayName, reason: 'structured-json-request-failed; retried plain JSON' }); return { text: await rawGenerate(apiKey, model, prompt, schema, { timeoutMs, nativeJson: false, thinking, stage, requestedModelId, resolvedModelId: selected.id, maxOutputTokens, operation: `${operation}:json-retry` }), model, mode: modelMode, fallbackLog, usedNativeJson: false }; }
         throw err;
       }
     } catch (err) {
@@ -123,14 +125,12 @@ export async function callGemini(apiKey, prompt, { modelMode = MODEL_SELECTION_M
 
 export async function repairJsonWithGemini(apiKey, rawText, { modelSelection, schema = CHITFORGE_RESPONSE_SCHEMA } = {}) {
   const prompt = `Convert the following response into valid JSON matching the supplied schema. Do not change factual content. Do not add facts. Do not remove facts. Do not invent sources. Only repair structure and formatting. Return ONLY valid JSON.\n\nRAW RESPONSE:\n${rawText}`;
-  return callGemini(apiKey, prompt, { ...(modelSelection || {}), schema, timeoutMs: 35000 });
+  return callGemini(apiKey, prompt, { ...(modelSelection || {}), schema, timeoutMs: 35000, operation: 'json-repair' });
 }
 
-export async function callFactCheck(apiKey, prompt, { primaryModelId, modelSelection } = {}) {
-  const discovered = await discoverGeminiModels(apiKey);
+export async function callFactCheck(apiKey, prompt, { modelSelection } = {}) {
   const manual = modelSelection?.modelMode === MODEL_SELECTION_MODES.MANUAL && modelSelection?.manualModelId;
-  const model = manual ? pickModel(discovered.compatible, MODEL_SELECTION_MODES.MANUAL, modelSelection.manualModelId, MODEL_STAGES.REVIEW) : (selectFactCheckModel(discovered.compatible, primaryModelId) || pickModel(discovered.compatible, modelSelection?.modelMode, modelSelection?.manualModelId, MODEL_STAGES.REVIEW));
-  const response = await callGemini(apiKey, prompt, { modelMode: MODEL_SELECTION_MODES.MANUAL, manualModelId: model?.id, requestedModelId: manual ? modelSelection.manualModelId : model?.id, stage: MODEL_STAGES.REVIEW, schema: FACT_CHECK_RESPONSE_SCHEMA, timeoutMs: 45000, maxOutputTokens: 1536 });
+  const response = await callGemini(apiKey, prompt, { modelMode: modelSelection?.modelMode || MODEL_SELECTION_MODES.BEST, manualModelId: modelSelection?.manualModelId, requestedModelId: manual ? modelSelection.manualModelId : undefined, stage: MODEL_STAGES.REVIEW, schema: FACT_CHECK_RESPONSE_SCHEMA, timeoutMs: 45000, maxOutputTokens: 1536, operation: 'fact-check' });
   return response;
 }
 

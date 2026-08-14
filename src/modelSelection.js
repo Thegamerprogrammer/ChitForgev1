@@ -10,7 +10,15 @@ export const MODEL_STAGES = {
   REVIEW: 'review',
 };
 
-export const PREFERRED_MODELS = [];
+export const PREFERRED_MODELS = [
+  { id: 'gemini-3.1-pro-preview', priority: 100, tier: 'S', reason: 'Highest-quality complex reasoning' },
+  { id: 'gemini-3.6-flash', priority: 95, tier: 'S', reason: 'Excellent reasoning with strong speed' },
+  { id: 'gemini-3.5-flash', priority: 90, tier: 'A', reason: 'Strong general reasoning' },
+  { id: 'gemini-2.5-pro', priority: 88, tier: 'A', reason: 'Strong complex reasoning' },
+  { id: 'gemini-2.5-flash', priority: 80, tier: 'B', reason: 'Strong price-performance and reasoning' },
+  { id: 'gemini-3.1-flash-lite', priority: 60, tier: 'C', reason: 'Fast fallback' },
+  { id: 'gemini-3.5-flash-lite', priority: 55, tier: 'C', reason: 'High-throughput fallback' },
+];
 
 
 const PREFERENCE_BY_ID = new Map(PREFERRED_MODELS.map((item) => [item.id, item]));
@@ -127,7 +135,7 @@ function stageScore(model, stage = MODEL_STAGES.GENERATION) {
   let score = model.priority || 0;
   if ((model.inputTokenLimit || 0) >= req.longContext) score += 8;
   if (model.supportsThinking) score += req.reasoningWeight;
-  if (/pro/i.test(model.id)) score += stage === MODEL_STAGES.GENERATION ? 6 : 3;
+  if (/pro/i.test(model.id)) score += stage === MODEL_STAGES.GENERATION ? 0 : 3;
   if (/flash/i.test(model.id)) score += stage === MODEL_STAGES.RESEARCH ? 5 : 2;
   if (/lite/i.test(model.id)) score -= 8;
   if (/preview|experimental|exp/i.test(model.id)) score -= 4;
@@ -139,10 +147,16 @@ export function rankModelsForStage(models, stage = MODEL_STAGES.GENERATION) {
   return [...compatibleModels(models)].filter((model) => stageScore(model, stage) > -Infinity).sort((a, b) => stageScore(b, stage) - stageScore(a, stage) || b.priority - a.priority || a.displayName.localeCompare(b.displayName));
 }
 
-export function resolveBestModel({ stage = MODEL_STAGES.GENERATION, availableModels = [], modelMode = MODEL_SELECTION_MODES.BEST, manualModelId, avoidModelIds = [] } = {}) {
+export function resolveModelPool({ stage = MODEL_STAGES.GENERATION, availableModels = [], avoidModelIds = [] } = {}) {
   const avoid = new Set(avoidModelIds);
-  const ranked = rankModelsForStage(availableModels, stage).filter((m) => !avoid.has(m.id));
-  if (modelMode === MODEL_SELECTION_MODES.MANUAL && manualModelId) return ranked.find((m) => m.id === manualModelId) || null;
+  const bestPossible = selectBest(availableModels);
+  const candidates = rankModelsForStage(availableModels, stage).filter((m) => !avoid.has(m.id));
+  return { bestPossible, bestUsable: candidates[0] || null, candidates };
+}
+
+export function resolveBestModel({ stage = MODEL_STAGES.GENERATION, availableModels = [], modelMode = MODEL_SELECTION_MODES.BEST, manualModelId, avoidModelIds = [] } = {}) {
+  const { candidates: ranked } = resolveModelPool({ stage, availableModels, avoidModelIds });
+  if (modelMode === MODEL_SELECTION_MODES.MANUAL) return manualModelId ? ranked.find((m) => m.id === manualModelId) || null : null;
   if (modelMode === MODEL_SELECTION_MODES.ROTATION) return selectSmartRotation(ranked.filter((m) => stageScore(m, stage) > -Infinity));
   return ranked[0] || null;
 }
